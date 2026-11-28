@@ -1,0 +1,229 @@
+(library (host)
+  (export
+    ;; The system's constants
+    host-clock-ticks host-page-size host-cpu-count host-name
+
+    ;; Accounts
+    host-user-name host-group-name
+
+    ;; File systems
+    host-file-system-space file-system-space? file-system-space-total file-system-space-free
+    file-system-space-available file-system-space-files file-system-space-files-free
+
+    ;; Kernel files
+    host-read-file host-read-link host-errno-kind errno-kind)
+  (import (chezscheme))
+
+  (define c-sysconf
+    (begin
+      (load-shared-object #f)
+      (foreign-procedure "sysconf" (int) long)))
+  (define c-gethostname (foreign-procedure "gethostname" (uptr size_t) int))
+  (define c-strerror-r (foreign-procedure "strerror_r" (int uptr size_t) uptr))
+  (define c-memcpy (foreign-procedure "memcpy" (u8* uptr size_t) uptr))
+  (define c-close (foreign-procedure "close" (int) int))
+  ;; Each call can wait, on a network directory, a dead network mount or a
+  ;; device a kernel file reads from, so it lets other threads collect
+  ;; meanwhile and takes only integers and foreign memory.
+  (define c-open (foreign-procedure __collect_safe __errno "open" (uptr int) int))
+  (define c-read (foreign-procedure __collect_safe __errno "read" (int uptr size_t) ssize_t))
+  (define c-readlink (foreign-procedure __collect_safe __errno "readlink" (uptr uptr size_t) ssize_t))
+  (define c-statvfs (foreign-procedure __collect_safe __errno "statvfs" (uptr uptr) int))
+  (define c-getpwuid-r (foreign-procedure __collect_safe "getpwuid_r" (unsigned-32 uptr uptr size_t uptr) int))
+  (define c-getgrgid-r (foreign-procedure __collect_safe "getgrgid_r" (unsigned-32 uptr uptr size_t uptr) int))
+
+  (define sc-clock-ticks 2)
+  (define sc-page-size 30)
+  (define sc-processors-online 84)
+  (define read-only-cloexec #o2000000)
+  (define enoent 2)
+  (define esrch 3)
+  (define eintr 4)
+  (define eio 5)
+  (define eacces 13)
+  (define einval 22)
+  (define erange 34)
+  (define enodata 61)
+  (define chunk-size 4096)
+
+  (define clock-ticks (c-sysconf sc-clock-ticks))
+  (define page-size (c-sysconf sc-page-size))
+
+  (define (host-clock-ticks) clock-ticks)
+  (define (host-page-size) page-size)
+  (define (host-cpu-count) (c-sysconf sc-processors-online))
+
+  (define (call-with-foreign size proc)
+    (let ([p (foreign-alloc size)])
+      (dynamic-wind void (lambda () (proc p)) (lambda () (foreign-free p)))))
+
+  (define (foreign->bytevector p n)
+    (let ([bv (make-bytevector n)])
+      (unless (fx= n 0) (c-memcpy bv p n))
+      bv))
+
+  (define (c-string->string p)
+    (let loop ([n 0])
+      (if (fx= (foreign-ref 'unsigned-8 p n) 0)
+          (utf8->string (foreign->bytevector p n))
+          (loop (fx+ n 1)))))
+
+  (define (call-with-c-string s proc)
+    (let* ([bv (string->utf8 s)] [n (bytevector-length bv)])
+      (call-with-foreign (fx+ n 1)
+        (lambda (p)
+          (do ([i 0 (fx+ i 1)]) ((fx= i n))
+            (foreign-set! 'unsigned-8 p i (bytevector-u8-ref bv i)))
+          (foreign-set! 'unsigned-8 p n 0)
+          (proc p)))))
+
+  (define (host-name)
+    (call-with-foreign 256
+      (lambda (p)
+        (foreign-set! 'unsigned-8 p 255 0)
+        (c-gethostname p 255)
+        (c-string->string p))))
+
+  (define-ftype passwd
+    (struct [name uptr] [password uptr] [uid unsigned-32] [gid unsigned-32] [gecos uptr] [home uptr] [shell uptr]))
+
+  (define-ftype group
+    (struct [name uptr] [password uptr] [gid unsigned-32] [members uptr]))
+
+  ;; getpwuid and getgrgid return one static entry that two threads would
+  ;; share; a buffer too small for an entry asks for a larger one.
+  (define (entry-name lookup id entry-size name-of)
+    (call-with-foreign entry-size
+      (lambda (entry)
+        (call-with-foreign (foreign-sizeof 'uptr)
+          (lambda (found)
+            (let retry ([size 1024])
+              (let-values ([(errno name)
+                            (call-with-foreign size
+                              (lambda (buffer)
+                                (let ([errno (lookup id entry buffer size found)])
+                                  (values errno
+                                          (and (fx= errno 0) (not (fx= (foreign-ref 'uptr found 0) 0))
+                                               (c-string->string (name-of entry)))))))])
+                (if (fx= errno erange) (retry (fx* size 2)) name))))))))
+
+  (define (check-id who id)
+    (unless (and (integer? id) (exact? id) (<= 0 id #xFFFFFFFF))
+      (assertion-violation who "not a user or group id" id)))
+
+  (define (host-user-name uid)
+    (check-id 'host-user-name uid)
+    (entry-name c-getpwuid-r uid (ftype-sizeof passwd)
+                (lambda (entry) (ftype-ref passwd (name) (make-ftype-pointer passwd entry)))))
+
+  (define (host-group-name gid)
+    (check-id 'host-group-name gid)
+    (entry-name c-getgrgid-r gid (ftype-sizeof group)
+                (lambda (entry) (ftype-ref group (name) (make-ftype-pointer group entry)))))
+
+  (define (system-reason errno)
+    (call-with-foreign 256 (lambda (buffer) (c-string->string (c-strerror-r errno buffer 256)))))
+
+  ;; Worded as Chez's own file procedures word a failure, so a user reads
+  ;; one form whichever raised it.
+  (define (raise-path-error who path errno)
+    (raise (condition (cond
+                        [(fx= errno enoent) (make-i/o-file-does-not-exist-error path)]
+                        [(fx= errno eacces) (make-i/o-file-protection-error path)]
+                        [else (make-i/o-filename-error path)])
+                      (make-who-condition who) (make-format-condition)
+                      (make-message-condition "failed for ~a: ~(~a~)")
+                      (make-irritants-condition (list path (system-reason errno))))))
+
+  (define-ftype statvfs
+    (struct [block-size unsigned-long] [fragment-size unsigned-long]
+            [blocks unsigned-long] [blocks-free unsigned-long] [blocks-available unsigned-long]
+            [files unsigned-long] [files-free unsigned-long] [files-available unsigned-long]
+            [id unsigned-long] [flags unsigned-long] [name-length unsigned-long] [spare (array 6 int)]))
+
+  (define-record-type file-system-space
+    (sealed #t)
+    (fields total free available files files-free))
+
+  (define (check-path who path)
+    (unless (string? path) (assertion-violation who "not a string" path)))
+
+  (define (host-file-system-space path)
+    (check-path 'host-file-system-space path)
+    (call-with-c-string path
+      (lambda (p)
+        (call-with-foreign (ftype-sizeof statvfs)
+          (lambda (buffer)
+            (let-values ([(result errno) (c-statvfs p buffer)])
+              (unless (fx= result 0) (raise-path-error 'host-file-system-space path errno)))
+            (let* ([s (make-ftype-pointer statvfs buffer)] [unit (ftype-ref statvfs (fragment-size) s)])
+              (make-file-system-space
+                (* unit (ftype-ref statvfs (blocks) s))
+                (* unit (ftype-ref statvfs (blocks-free) s))
+                (* unit (ftype-ref statvfs (blocks-available) s))
+                (ftype-ref statvfs (files) s)
+                (ftype-ref statvfs (files-free) s))))))))
+
+  (define-enumeration errno-kind (absent denied error) errno-kinds)
+
+  ;; A process gone gives ESRCH, and a device file with no value now gives
+  ;; EIO, ENODATA or EINVAL; none of them is a fault of the reader.
+  (define (host-errno-kind errno)
+    (unless (fixnum? errno) (assertion-violation 'host-errno-kind "not an errno" errno))
+    (cond
+      [(memv errno (list enoent esrch eio einval enodata)) (errno-kind absent)]
+      [(fx= errno eacces) (errno-kind denied)]
+      [else (errno-kind error)]))
+
+  (define (failed who path errno)
+    (if (eq? (host-errno-kind errno) (errno-kind absent))
+        #f
+        (raise-path-error who path errno)))
+
+  (define (read-to-end fd buffer)
+    (let-values ([(out take) (open-bytevector-output-port)])
+      (let loop ()
+        (let-values ([(n errno) (c-read fd buffer chunk-size)])
+          (cond
+            [(fx> n 0) (put-bytevector out (foreign->bytevector buffer n)) (loop)]
+            [(fx= n 0) (values (utf8->string (take)) 0)]
+            [(fx= errno eintr) (loop)]
+            [else (values #f errno)])))))
+
+  (define (host-read-file path)
+    (check-path 'host-read-file path)
+    (call-with-c-string path
+      (lambda (p)
+        (let retry ()
+          (let-values ([(fd errno) (c-open p read-only-cloexec)])
+            (cond
+              [(fx>= fd 0)
+               (let-values ([(text errno)
+                             (dynamic-wind
+                               void
+                               (lambda () (call-with-foreign chunk-size (lambda (buffer) (read-to-end fd buffer))))
+                               (lambda () (c-close fd)))])
+                 (or text (failed 'host-read-file path errno)))]
+              [(fx= errno eintr) (retry)]
+              [else (failed 'host-read-file path errno)]))))))
+
+  (define (host-read-link path)
+    (check-path 'host-read-link path)
+    (call-with-c-string path
+      (lambda (p)
+        (let loop ([size 256])
+          (let-values ([(n errno text)
+                        (call-with-foreign size
+                          (lambda (buffer)
+                            (let-values ([(n errno) (c-readlink p buffer size)])
+                              (values n errno
+                                      (and (fx>= n 0) (fx< n size) (utf8->string (foreign->bytevector buffer n)))))))])
+            (cond
+              [text text]
+              [(fx= n size) (loop (fx* size 2))]
+              [else (failed 'host-read-link path errno)]))))))
+
+  (record-writer (record-type-descriptor file-system-space)
+    (lambda (s p wr)
+      (fprintf p "#<file-system-space ~a of ~a bytes available>"
+        (file-system-space-available s) (file-system-space-total s)))))
