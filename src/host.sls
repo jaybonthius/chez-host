@@ -91,7 +91,7 @@
     (struct [name uptr] [password uptr] [gid unsigned-32] [members uptr]))
 
   ;; getpwuid and getgrgid return one static entry that two threads would
-  ;; share; a buffer too small for an entry asks for a larger one.
+  ;; share.
   (define (entry-name lookup id entry-size name-of)
     (call-with-foreign entry-size
       (lambda (entry)
