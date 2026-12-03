@@ -4,8 +4,6 @@ TEST_DIR ?= ../chez-test
 OBJ := build/obj
 DEPENDENCIES := $(TEST_DIR)/build/obj/src
 LIBDIRS := src::$(OBJ)/src:$(DEPENDENCIES)
-BUILD_TIMEOUT ?= 600
-TEST_TIMEOUT ?= 120
 TESTS := $(sort $(wildcard tests/*-test.sps))
 
 .PHONY: deps layout build test clean $(TESTS:%=run/%)
@@ -28,7 +26,7 @@ $(LAYOUT): src/host/layout.c
 # Phony so that Chez, which tracks what each object was built against,
 # decides what is stale.
 build: layout
-	$(CAP) timeout $(BUILD_TIMEOUT) $(SCHEME) -q --libdirs $(DEPENDENCIES) --script build.ss
+	$(CAP) $(SCHEME) -q --libdirs $(DEPENDENCIES) --script build.ss
 
 # One process per test file. A file fails when it exits non-zero or writes
 # to standard error.
@@ -36,7 +34,7 @@ test: $(TESTS:%=run/%)
 
 $(TESTS:%=run/%): run/%: build
 	@err=$$(mktemp); \
-	$(CAP) timeout $(TEST_TIMEOUT) $(SCHEME) --libdirs '$(LIBDIRS)' --program ./$(OBJ)/$(*:.sps=.so) 2> $$err; \
+	$(CAP) $(SCHEME) --libdirs '$(LIBDIRS)' --program ./$(OBJ)/$(*:.sps=.so) 2> $$err; \
 	status=$$?; cat $$err >&2; \
 	if [ $$status -ne 0 ] || [ -s $$err ]; then rm -f $$err; echo "FAIL $*" >&2; exit 1; fi; \
 	rm -f $$err

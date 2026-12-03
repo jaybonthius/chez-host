@@ -9,6 +9,7 @@ jobs:
   test:
     name: ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -24,8 +25,6 @@ jobs:
       - uses: jaybonthius/setup-chez-scheme@v1
       - run: make deps build
         working-directory: chez-host
-      # The tests read Linux's /proc; on macOS the build, which runs the
-      # layout program, is the check.
-      - if: runner.os == 'Linux'
-        run: make test
+      - run: make test
         working-directory: chez-host
+        timeout-minutes: 5

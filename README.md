@@ -1,6 +1,6 @@
 # chez-host
 
-Questions to the system that read no file tree a caller could point elsewhere, for threaded Chez Scheme 10.4.1 on Linux with glibc: the clock rate, page size and processor count, the host's name, account names, a file system's space, a path's owner and mode, and a reader for kernel files that tells a missing file from a refused one. It binds the C library with `foreign-procedure`, and offers the system's numbers and struct layouts that a binding of its own needs, on Linux and macOS, read at build time by a small C program.
+Questions to the system that read no file tree a caller could point elsewhere, for threaded Chez Scheme 10.4.1 on Linux with glibc and on macOS: the clock rate, page size and processor count, the host's name, account names, a file system's space, a path's owner and mode, and a reader for kernel files that tells a missing file from a refused one. It binds the C library with `foreign-procedure`, and offers the system's numbers and struct layouts that a binding of its own needs, read at build time by a small C program. On macOS, `host-clock-ticks`, `host-page-size`, `host-cpu-count` and `host-file-system-space` give wrong answers: they use Linux's `sysconf` numbers and glibc's `struct statvfs`.
 
 ```scheme
 (import (chezscheme) (host))
@@ -37,4 +37,4 @@ make SCHEME=/path/to/chez-10.4.1/scheme deps build
 make SCHEME=/path/to/chez-10.4.1/scheme test
 ```
 
-The build needs a C compiler as `cc`. The tests need [chez-test](https://github.com/jaybonthius/chez-test), found beside this library or at `TEST_DIR`, and run on the machine itself. Programs import `(host)` with `--libdirs /path/to/chez-host/src::/path/to/chez-host/build/obj/src`. `(host)` includes `build/host/layout.ss`, found beside `src/host.sls` or in the working folder, so a build that compiles it elsewhere writes the file with `make layout LAYOUT=src/build/host/layout.ss`. `CAP` prefixes every build and test process.
+The build needs a C compiler as `cc`. The tests need [chez-test](https://github.com/jaybonthius/chez-test), found beside this library or at `TEST_DIR`, and run on the machine itself; those that read `/proc` run on Linux only. Programs import `(host)` with `--libdirs /path/to/chez-host/src::/path/to/chez-host/build/obj/src`. `(host)` includes `build/host/layout.ss`, found beside `src/host.sls` or in the working folder, so a build that compiles it elsewhere writes the file with `make layout LAYOUT=src/build/host/layout.ss`. `CAP` prefixes every build and test process.
