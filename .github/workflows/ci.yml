@@ -1,0 +1,31 @@
+name: ci
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-26, macos-26-intel]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: chez-host
+      - uses: actions/checkout@v7
+        with:
+          repository: jaybonthius/chez-test
+          path: chez-test
+      - uses: jaybonthius/setup-chez-scheme@v1
+      - run: make deps build
+        working-directory: chez-host
+      # The tests read Linux's /proc; on macOS the build, which runs the
+      # layout program, is the check.
+      - if: runner.os == 'Linux'
+        run: make test
+        working-directory: chez-host
