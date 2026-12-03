@@ -8,6 +8,8 @@
 (define object-root "build/obj")
 (define library-roots '("src" "tests/lib"))
 
+;; include searches source-directories, never the including file's directory.
+(source-directories '("src" "."))
 (library-directories
   (append
     (map (lambda (root) (cons root (string-append object-root "/" root)))

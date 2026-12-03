@@ -8,14 +8,26 @@ BUILD_TIMEOUT ?= 600
 TEST_TIMEOUT ?= 120
 TESTS := $(sort $(wildcard tests/*-test.sps))
 
-.PHONY: deps build test clean $(TESTS:%=run/%)
+.PHONY: deps layout build test clean $(TESTS:%=run/%)
 
 deps:
 	$(MAKE) -C $(TEST_DIR) SCHEME=$(SCHEME) CAP='$(CAP)' build
 
+# The numbers and struct layouts differ between systems and machines, so
+# a C program compiled where the library runs writes them. (host)
+# includes the file from its own folder or from the working folder.
+LAYOUT ?= build/host/layout.ss
+
+layout: $(LAYOUT)
+
+$(LAYOUT): src/host/layout.c
+	@mkdir -p $(dir $@)
+	cc -o $(basename $@) src/host/layout.c
+	$(basename $@) > $@.new && mv $@.new $@
+
 # Phony so that Chez, which tracks what each object was built against,
 # decides what is stale.
-build:
+build: layout
 	$(CAP) timeout $(BUILD_TIMEOUT) $(SCHEME) -q --libdirs $(DEPENDENCIES) --script build.ss
 
 # One process per test file. A file fails when it exits non-zero or writes

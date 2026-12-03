@@ -86,6 +86,38 @@
   (check-equal? #f (host-read-link (in-folder "missing"))))
 
 (define c-mkfifo (foreign-procedure "mkfifo" (string int) int))
+(define c-getuid (foreign-procedure "getuid" () unsigned-32))
+
+(test "on x86-64 Linux the generated numbers and layouts are the ones its headers give"
+  (when (eq? (machine-type) 'ta6le)
+    (let ([s (make-ftype-pointer stat 0)])
+      (check-equal? 144 (ftype-sizeof stat))
+      (check-equal? '(16 24 28 32 48 64 88 96)
+        (map ftype-pointer-address
+             (list (ftype-&ref stat (links) s) (ftype-&ref stat (mode) s) (ftype-&ref stat (uid) s)
+                   (ftype-&ref stat (gid) s) (ftype-&ref stat (size) s) (ftype-&ref stat (blocks) s)
+                   (ftype-&ref stat (modified) s) (ftype-&ref stat (modified-nanoseconds) s)))))
+    (check-equal? "lstat" lstat-entry)
+    (check-equal? '(#o170000 #o040000 #o100000 #o120000) (list s-ifmt s-ifdir s-ifreg s-iflnk))
+    (check-equal? '(2 1 1 2 2 4 #x4000 #f) (list af-inet sock-stream sol-socket so-reuseaddr shut-rdwr eintr msg-nosignal so-nosigpipe))
+    (check-equal? '(16 #f 0 2 2 4)
+      (list sockaddr-in-size sockaddr-in-length sockaddr-in-family sockaddr-in-family-size sockaddr-in-port sockaddr-in-addr))))
+
+(test "a path's owner and mode are read through the generated layout, without following a link"
+  (let ([file (in-folder "mode")] [link (in-folder "link")])
+    (close-port (open-file-output-port file (file-options no-fail)))
+    (chmod file #o640)
+    (check-equal? (cons (c-getuid) (fxior s-ifreg #o640)) (host-path-owner-and-mode file))
+    (check-equal? (cons (c-getuid) (fxior s-ifdir #o700))
+      (begin (chmod folder #o700) (host-path-owner-and-mode folder)))
+    (check-equal? 0 (system (format "ln -s ~a ~a" file link)))
+    (check-equal? s-iflnk (fxand s-ifmt (cdr (host-path-owner-and-mode link))))
+    (check-equal? #f (host-path-owner-and-mode (in-folder "missing")))
+    (check (host-path-missing? (in-folder "missing")))
+    (check (not (host-path-missing? file)))
+    (check-raises assertion-violation? (host-path-owner-and-mode 'path))
+    (delete-file link)
+    (delete-file file)))
 
 (test "a thread blocked reading a FIFO with no writer does not hold up a collection on another thread"
   (let ([fifo (in-folder "fifo")] [result (box 'waiting)])

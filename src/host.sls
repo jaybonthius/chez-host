@@ -11,8 +11,19 @@
     file-system-space-available file-system-space-files file-system-space-files-free
 
     ;; Kernel files
-    host-read-file host-read-link host-errno-kind errno-kind)
+    host-read-file host-read-link host-errno-kind errno-kind
+
+    ;; Paths
+    host-path-owner-and-mode host-path-missing?
+
+    ;; The system's numbers and layouts
+    stat lstat-entry s-ifmt s-ifdir s-ifreg s-iflnk
+    af-inet sock-stream sol-socket so-reuseaddr so-nosigpipe msg-nosignal shut-rdwr eintr
+    sockaddr-in-size sockaddr-in-length sockaddr-in-family sockaddr-in-family-size sockaddr-in-port
+    sockaddr-in-addr)
   (import (chezscheme))
+
+  (include "build/host/layout.ss")
 
   (define c-sysconf
     (begin
@@ -32,18 +43,12 @@
   (define c-getpwuid-r (foreign-procedure __collect_safe "getpwuid_r" (unsigned-32 uptr uptr size_t uptr) int))
   (define c-getgrgid-r (foreign-procedure __collect_safe "getgrgid_r" (unsigned-32 uptr uptr size_t uptr) int))
 
+  (define c-lstat (foreign-procedure __collect_safe __errno lstat-entry (uptr uptr) int))
+
   (define sc-clock-ticks 2)
   (define sc-page-size 30)
   (define sc-processors-online 84)
-  (define read-only-cloexec #o2000000)
-  (define enoent 2)
-  (define esrch 3)
-  (define eintr 4)
-  (define eio 5)
-  (define eacces 13)
-  (define einval 22)
-  (define erange 34)
-  (define enodata 61)
+  (define read-only-cloexec (fxior o-rdonly o-cloexec))
   (define chunk-size 4096)
 
   (define clock-ticks (c-sysconf sc-clock-ticks))
@@ -222,6 +227,30 @@
               [text text]
               [(fx= n size) (loop (fx* size 2))]
               [else (failed 'host-read-link path errno)]))))))
+
+  ;; A symbolic link is read as itself, so a folder that is a link to
+  ;; another user's is not taken for the user's own.
+  (define (path-status who path)
+    (check-path who path)
+    (call-with-c-string path
+      (lambda (p)
+        (call-with-foreign (ftype-sizeof stat)
+          (lambda (buffer)
+            (let-values ([(result errno) (c-lstat p buffer)])
+              (if (fx= result 0)
+                  (let ([s (make-ftype-pointer stat buffer)])
+                    (values (cons (ftype-ref stat (uid) s) (ftype-ref stat (mode) s)) 0))
+                  (values #f errno))))))))
+
+  (define (host-path-owner-and-mode path)
+    (let-values ([(found errno) (path-status 'host-path-owner-and-mode path)])
+      found))
+
+  ;; Any other failure, such as a passing network error, leaves the path
+  ;; taken to exist.
+  (define (host-path-missing? path)
+    (let-values ([(found errno) (path-status 'host-path-missing? path)])
+      (fx= errno enoent)))
 
   (record-writer (record-type-descriptor file-system-space)
     (lambda (s p wr)
