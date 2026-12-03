@@ -25,18 +25,12 @@
 
 (define linux? (string=? "Linux" (car (words (command-output "uname -s")))))
 
-(define (cpu-lines)
-  (filter (lambda (line) (and (> (string-length line) 3) (string=? (substring line 0 3) "cpu")
-                              (char-numeric? (string-ref line 3))))
-          (let loop ([lines '()] [p (open-input-file "/proc/stat")])
-            (let ([line (get-line p)])
-              (if (eof-object? line) (begin (close-port p) lines) (loop (cons line lines) p))))))
+(define (getconf name) (string->number (car (words (command-output (string-append "getconf " name))))))
 
-(when linux?
-  (test "the clock rate, page size and processor count are the system's"
-    (check-equal? 100 (host-clock-ticks))
-    (check-equal? 4096 (host-page-size))
-    (check-equal? (length (cpu-lines)) (host-cpu-count))))
+(test "the clock rate, page size and processor count are the system's"
+  (check-equal? (getconf "CLK_TCK") (host-clock-ticks))
+  (check-equal? (getconf "PAGESIZE") (host-page-size))
+  (check-equal? (getconf "_NPROCESSORS_ONLN") (host-cpu-count)))
 
 (test "the host name is the system's"
   (check-equal? (car (words (command-output (if linux? "cat /proc/sys/kernel/hostname" "hostname")))) (host-name)))
@@ -52,19 +46,21 @@
     (check-raises assertion-violation? (host-user-name -1))
     (check-raises assertion-violation? (host-user-name "jay"))))
 
-(when linux?
-  (test "a file system's space is what stat -f reports, and its sizes are ordered"
-    (let ([space (host-file-system-space "/")]
-          [stat (map string->number (words (command-output "stat -f -c '%b %S %c %d' /")))])
-      (check (>= (file-system-space-total space) (file-system-space-free space) (file-system-space-available space)))
-      (check-equal? (* (car stat) (cadr stat)) (file-system-space-total space))
-      (check-equal? (caddr stat) (file-system-space-files space))
-      (check (<= (file-system-space-files-free space) (file-system-space-files space))))))
+(test "a file system's space is what the system reports, and its sizes are ordered"
+  (let ([space (host-file-system-space "/")])
+    (check (>= (file-system-space-total space) (file-system-space-free space) (file-system-space-available space)))
+    (check (<= (file-system-space-files-free space) (file-system-space-files space)))
+    (if linux?
+        (let ([stat (map string->number (words (command-output "stat -f -c '%b %S %c %d' /")))])
+          (check-equal? (* (car stat) (cadr stat)) (file-system-space-total space))
+          (check-equal? (caddr stat) (file-system-space-files space)))
+        (check-equal? (* 1024 (string->number (cadr (words (command-output "df -P -k / | tail -1")))))
+          (file-system-space-total space)))))
 
-(test "a missing path's space raises a does-not-exist error naming the path"
+(test "a missing path's space raises a does-not-exist error naming the path and the system's reason"
   (check-raises i/o-file-does-not-exist-error? (host-file-system-space (in-folder "missing")))
-  (check-equal? (list (in-folder "missing"))
-    (guard (c [(i/o-filename-error? c) (list (i/o-error-filename c))])
+  (check-equal? (list (in-folder "missing") (list (in-folder "missing") "No such file or directory"))
+    (guard (c [(i/o-filename-error? c) (list (i/o-error-filename c) (condition-irritants c))])
       (host-file-system-space (in-folder "missing")))))
 
 (when linux?
@@ -104,23 +100,44 @@
 (define c-getuid (foreign-procedure "getuid" () unsigned-32))
 
 (define-record-type system-layout
-  (fields stat-size stat-offsets lstat-entry constants sockaddr-in))
+  (fields stat-size stat-offsets lstat-entry constants sockaddr-in internals))
 
 ;; From each system's headers: struct stat's size and the offsets of its
 ;; links, mode, uid, gid, size, blocks, modified and modified-nanoseconds
 ;; fields; then af-inet, sock-stream, sol-socket, so-reuseaddr, shut-rdwr,
 ;; eintr, msg-nosignal and so-nosigpipe; then sockaddr_in's size and its
-;; length, family, family size, port and address.
+;; length, family, family size, port and address; then what the library
+;; uses itself: struct passwd's size and name offset, struct group's,
+;; whether strerror_r returns the message, _SC_CLK_TCK, _SC_PAGESIZE and
+;; _SC_NPROCESSORS_ONLN, and struct statvfs's size and the offsets of its
+;; f_frsize, f_blocks, f_bfree, f_bavail, f_files and f_ffree.
 (define layouts
   (let ([linux-constants '(2 1 1 2 2 4 #x4000 #f)]
         [linux-sockaddr-in '(16 #f 0 2 2 4)]
+        [linux-internals '(48 0 32 0 #t 2 30 84 112 (8 16 24 32 40 48))]
         [macos-stat-offsets '(6 4 16 20 96 104 48 56)]
         [macos-constants '(2 1 #xffff 4 2 4 #x80000 #x1022)]
-        [macos-sockaddr-in '(16 0 1 1 2 4)])
-    `([ta6le . ,(make-system-layout 144 '(16 24 28 32 48 64 88 96) "lstat" linux-constants linux-sockaddr-in)]
-      [tarm64le . ,(make-system-layout 128 '(20 16 24 28 48 64 88 96) "lstat" linux-constants linux-sockaddr-in)]
-      [ta6osx . ,(make-system-layout 144 macos-stat-offsets "lstat$INODE64" macos-constants macos-sockaddr-in)]
-      [tarm64osx . ,(make-system-layout 144 macos-stat-offsets "lstat" macos-constants macos-sockaddr-in)])))
+        [macos-sockaddr-in '(16 0 1 1 2 4)]
+        [macos-internals '(72 0 32 0 #f 3 29 58 64 (8 16 20 24 28 32))])
+    `([ta6le . ,(make-system-layout 144 '(16 24 28 32 48 64 88 96) "lstat" linux-constants linux-sockaddr-in
+                  linux-internals)]
+      [tarm64le . ,(make-system-layout 128 '(20 16 24 28 48 64 88 96) "lstat" linux-constants linux-sockaddr-in
+                     linux-internals)]
+      [ta6osx . ,(make-system-layout 144 macos-stat-offsets "lstat$INODE64" macos-constants macos-sockaddr-in
+                   macos-internals)]
+      [tarm64osx . ,(make-system-layout 144 macos-stat-offsets "lstat" macos-constants macos-sockaddr-in
+                      macos-internals)])))
+
+(define generated-internals
+  (let ()
+    (include "build/host/layout.ss")
+    (let ([v (make-ftype-pointer statvfs 0)])
+      (list passwd-size passwd-name group-size group-name strerror-r-returns-message?
+            sc-clk-tck sc-pagesize sc-nprocessors-onln (ftype-sizeof statvfs)
+            (map ftype-pointer-address
+                 (list (ftype-&ref statvfs (fragment-size) v) (ftype-&ref statvfs (blocks) v)
+                       (ftype-&ref statvfs (blocks-free) v) (ftype-&ref statvfs (blocks-available) v)
+                       (ftype-&ref statvfs (files) v) (ftype-&ref statvfs (files-free) v)))))))
 
 (test "the generated numbers and layouts are the ones the system's headers give"
   (let ([layout (cond [(assq (machine-type) layouts) => cdr] [else #f])]
@@ -139,7 +156,8 @@
         (list af-inet sock-stream sol-socket so-reuseaddr shut-rdwr eintr msg-nosignal so-nosigpipe))
       (check-equal? (system-layout-sockaddr-in layout)
         (list sockaddr-in-size sockaddr-in-length sockaddr-in-family sockaddr-in-family-size
-              sockaddr-in-port sockaddr-in-addr)))))
+              sockaddr-in-port sockaddr-in-addr))
+      (check-equal? (system-layout-internals layout) generated-internals))))
 
 (test "a path's owner and mode are read through the generated layout, without following a link"
   (let ([file (in-folder "mode")] [link (in-folder "link")])

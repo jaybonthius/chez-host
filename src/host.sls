@@ -30,7 +30,13 @@
       (load-shared-object #f)
       (foreign-procedure "sysconf" (int) long)))
   (define c-gethostname (foreign-procedure "gethostname" (uptr size_t) int))
-  (define c-strerror-r (foreign-procedure "strerror_r" (int uptr size_t) uptr))
+  (define c-strerror-r
+    (if strerror-r-returns-message?
+        (foreign-procedure "strerror_r" (int uptr size_t) uptr)
+        (let ([strerror-r (foreign-procedure "strerror_r" (int uptr size_t) int)])
+          (lambda (errno buffer size)
+            (strerror-r errno buffer size)
+            buffer))))
   (define c-memcpy (foreign-procedure "memcpy" (u8* uptr size_t) uptr))
   (define c-close (foreign-procedure "close" (int) int))
   ;; Each call can wait, on a network directory, a dead network mount or a
@@ -45,18 +51,15 @@
 
   (define c-lstat (foreign-procedure __collect_safe __errno lstat-entry (uptr uptr) int))
 
-  (define sc-clock-ticks 2)
-  (define sc-page-size 30)
-  (define sc-processors-online 84)
   (define read-only-cloexec (fxior o-rdonly o-cloexec))
   (define chunk-size 4096)
 
-  (define clock-ticks (c-sysconf sc-clock-ticks))
-  (define page-size (c-sysconf sc-page-size))
+  (define clock-ticks (c-sysconf sc-clk-tck))
+  (define page-size (c-sysconf sc-pagesize))
 
   (define (host-clock-ticks) clock-ticks)
   (define (host-page-size) page-size)
-  (define (host-cpu-count) (c-sysconf sc-processors-online))
+  (define (host-cpu-count) (c-sysconf sc-nprocessors-onln))
 
   (define (call-with-foreign size proc)
     (let ([p (foreign-alloc size)])
@@ -89,15 +92,9 @@
         (c-gethostname p 255)
         (c-string->string p))))
 
-  (define-ftype passwd
-    (struct [name uptr] [password uptr] [uid unsigned-32] [gid unsigned-32] [gecos uptr] [home uptr] [shell uptr]))
-
-  (define-ftype group
-    (struct [name uptr] [password uptr] [gid unsigned-32] [members uptr]))
-
   ;; getpwuid and getgrgid return one static entry that two threads would
   ;; share.
-  (define (entry-name lookup id entry-size name-of)
+  (define (entry-name lookup id entry-size name-offset)
     (call-with-foreign entry-size
       (lambda (entry)
         (call-with-foreign (foreign-sizeof 'uptr)
@@ -109,7 +106,7 @@
                                 (let ([errno (lookup id entry buffer size found)])
                                   (values errno
                                           (and (fx= errno 0) (not (fx= (foreign-ref 'uptr found 0) 0))
-                                               (c-string->string (name-of entry)))))))])
+                                               (c-string->string (foreign-ref 'uptr entry name-offset)))))))])
                 (if (fx= errno erange) (retry (fx* size 2)) name))))))))
 
   (define (check-id who id)
@@ -118,13 +115,11 @@
 
   (define (host-user-name uid)
     (check-id 'host-user-name uid)
-    (entry-name c-getpwuid-r uid (ftype-sizeof passwd)
-                (lambda (entry) (ftype-ref passwd (name) (make-ftype-pointer passwd entry)))))
+    (entry-name c-getpwuid-r uid passwd-size passwd-name))
 
   (define (host-group-name gid)
     (check-id 'host-group-name gid)
-    (entry-name c-getgrgid-r gid (ftype-sizeof group)
-                (lambda (entry) (ftype-ref group (name) (make-ftype-pointer group entry)))))
+    (entry-name c-getgrgid-r gid group-size group-name))
 
   (define (system-reason errno)
     (call-with-foreign 256 (lambda (buffer) (c-string->string (c-strerror-r errno buffer 256)))))
@@ -139,12 +134,6 @@
                       (make-who-condition who) (make-format-condition)
                       (make-message-condition "failed for ~a: ~(~a~)")
                       (make-irritants-condition (list path (system-reason errno))))))
-
-  (define-ftype statvfs
-    (struct [block-size unsigned-long] [fragment-size unsigned-long]
-            [blocks unsigned-long] [blocks-free unsigned-long] [blocks-available unsigned-long]
-            [files unsigned-long] [files-free unsigned-long] [files-available unsigned-long]
-            [id unsigned-long] [flags unsigned-long] [name-length unsigned-long] [spare (array 6 int)]))
 
   (define-record-type file-system-space
     (sealed #t)

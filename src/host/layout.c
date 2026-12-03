@@ -1,12 +1,17 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <netinet/in.h>
+#include <pwd.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
 
 #define CONSTANT(name, value) printf("(define %s %lld)\n", name, (long long)(value))
 #define OFFSET(name, type, member) printf("(define %s %zu)\n", name, offsetof(type, member))
@@ -29,9 +34,8 @@ struct field {
     int is_signed;
 };
 
-#define FIELD(name, member)                                                                                    \
-    {name, offsetof(struct stat, member), sizeof(((struct stat *)0)->member),                                  \
-     (__typeof__(((struct stat *)0)->member))-1 < 0}
+#define FIELD(type, name, member)                                                                              \
+    {name, offsetof(type, member), sizeof(((type *)0)->member), (__typeof__(((type *)0)->member))-1 < 0}
 
 static int by_offset(const void *a, const void *b)
 {
@@ -46,31 +50,71 @@ static void padding(size_t *at, size_t to)
 }
 
 /* Fields the Scheme side never reads are padding, so the ftype has the
-   size and offsets of this system's struct stat whatever else it holds. */
-static void stat_ftype(void)
+   size and offsets of this system's struct whatever else it holds. */
+static void ftype(const char *name, struct field *fields, size_t count, size_t size)
 {
-    struct field fields[] = {
-        FIELD("links", st_nlink),        FIELD("mode", st_mode),   FIELD("uid", st_uid),
-        FIELD("gid", st_gid),            FIELD("size", st_size),   FIELD("blocks", st_blocks),
-        FIELD("modified", MTIME.tv_sec), FIELD("modified-nanoseconds", MTIME.tv_nsec),
-    };
-    size_t count = sizeof fields / sizeof fields[0], at = 0;
+    size_t at = 0;
     qsort(fields, count, sizeof fields[0], by_offset);
-    printf("(define-ftype stat\n  (struct");
+    printf("(define-ftype %s\n  (struct", name);
     for (size_t i = 0; i != count; ++i) {
         padding(&at, fields[i].offset);
         printf("\n    [%s %s-%zu]", fields[i].name, fields[i].is_signed ? "integer" : "unsigned",
                fields[i].size * 8);
         at += fields[i].size;
     }
-    padding(&at, sizeof(struct stat));
+    padding(&at, size);
     printf("))\n");
+}
+
+static void stat_ftype(void)
+{
+    struct field fields[] = {
+        FIELD(struct stat, "links", st_nlink),
+        FIELD(struct stat, "mode", st_mode),
+        FIELD(struct stat, "uid", st_uid),
+        FIELD(struct stat, "gid", st_gid),
+        FIELD(struct stat, "size", st_size),
+        FIELD(struct stat, "blocks", st_blocks),
+        FIELD(struct stat, "modified", MTIME.tv_sec),
+        FIELD(struct stat, "modified-nanoseconds", MTIME.tv_nsec),
+    };
+    ftype("stat", fields, sizeof fields / sizeof fields[0], sizeof(struct stat));
+}
+
+/* macOS's block and file counts are 32 bits wide. */
+static void statvfs_ftype(void)
+{
+    struct field fields[] = {
+        FIELD(struct statvfs, "fragment-size", f_frsize),
+        FIELD(struct statvfs, "blocks", f_blocks),
+        FIELD(struct statvfs, "blocks-free", f_bfree),
+        FIELD(struct statvfs, "blocks-available", f_bavail),
+        FIELD(struct statvfs, "files", f_files),
+        FIELD(struct statvfs, "files-free", f_ffree),
+    };
+    ftype("statvfs", fields, sizeof fields / sizeof fields[0], sizeof(struct statvfs));
 }
 
 int main(void)
 {
     printf("(define lstat-entry \"%s\")\n", LSTAT_ENTRY);
     stat_ftype();
+    statvfs_ftype();
+    printf("(define passwd-size %zu)\n", sizeof(struct passwd));
+    OFFSET("passwd-name", struct passwd, pw_name);
+    printf("(define group-size %zu)\n", sizeof(struct group));
+    OFFSET("group-name", struct group, gr_name);
+    /* glibc's strerror_r returns the message, which need not be in the
+       buffer; the POSIX one, which macOS has, returns 0 and fills the
+       buffer. */
+    {
+        char buffer[1];
+        printf("(define strerror-r-returns-message? %s)\n",
+               _Generic(strerror_r(0, buffer, sizeof buffer), char *: "#t", default: "#f"));
+    }
+    CONSTANT("sc-clk-tck", _SC_CLK_TCK);
+    CONSTANT("sc-pagesize", _SC_PAGESIZE);
+    CONSTANT("sc-nprocessors-onln", _SC_NPROCESSORS_ONLN);
     CONSTANT("s-ifmt", S_IFMT);
     CONSTANT("s-ifdir", S_IFDIR);
     CONSTANT("s-ifreg", S_IFREG);

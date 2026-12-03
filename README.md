@@ -1,6 +1,6 @@
 # chez-host
 
-Questions to the system that read no file tree a caller could point elsewhere, for threaded Chez Scheme 10.4.1 on Linux with glibc and on macOS: the clock rate, page size and processor count, the host's name, account names, a file system's space, a path's owner and mode, and a reader for kernel files that tells a missing file from a refused one. It binds the C library with `foreign-procedure`, and offers the system's numbers and struct layouts that a binding of its own needs, read at build time by a small C program. On macOS, `host-clock-ticks`, `host-page-size`, `host-cpu-count` and `host-file-system-space` give wrong answers: they use Linux's `sysconf` numbers and glibc's `struct statvfs`.
+Questions to the system that read no file tree a caller could point elsewhere, for threaded Chez Scheme 10.4.1 on Linux with glibc and on macOS: the clock rate, page size and processor count, the host's name, account names, a file system's space, a path's owner and mode, and a reader for kernel files that tells a missing file from a refused one. It binds the C library with `foreign-procedure`, and offers the system's numbers and struct layouts that a binding of its own needs; every number and layout that differs between systems is read at build time by a small C program.
 
 ```scheme
 (import (chezscheme) (host))
