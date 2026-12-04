@@ -75,9 +75,16 @@
   (define (host-page-size) page-size)
   (define (host-cpu-count) (c-sysconf sc-nprocessors-onln))
 
+  ;; C reads and writes bytevectors that never move, which the collector
+  ;; frees: memory freed by a winder would be freed twice, since a guard
+  ;; with no clause for a condition raised inside the body re-enters it to
+  ;; raise again, and the winder runs again on the way out.
   (define (call-with-foreign size proc)
-    (let ([p (foreign-alloc size)])
-      (dynamic-wind void (lambda () (proc p)) (lambda () (foreign-free p)))))
+    (let ([bv (make-immobile-bytevector size 0)])
+      (call-with-values (lambda () (proc (object->reference-address bv)))
+        (lambda results
+          (keep-live bv)
+          (apply values results)))))
 
   (define (foreign->bytevector p n)
     (let ([bv (make-bytevector n)])
