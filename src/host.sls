@@ -221,11 +221,14 @@
           (let-values ([(fd errno) (c-open p read-only-cloexec)])
             (cond
               [(fx>= fd 0)
+               ;; Closed once: a guard's re-raise runs the winder again, and
+               ;; by then the number may be another file's.
                (let-values ([(text errno)
-                             (dynamic-wind
-                               void
-                               (lambda () (call-with-foreign chunk-size (lambda (buffer) (read-to-end fd buffer))))
-                               (lambda () (c-close fd)))])
+                             (let ([open? #t])
+                               (dynamic-wind
+                                 void
+                                 (lambda () (call-with-foreign chunk-size (lambda (buffer) (read-to-end fd buffer))))
+                                 (lambda () (when open? (set! open? #f) (c-close fd)))))])
                  (or text (failed 'host-read-file path errno)))]
               [(fx= errno eintr) (retry)]
               [else (failed 'host-read-file path errno)]))))))
