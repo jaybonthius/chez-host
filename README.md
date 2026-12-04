@@ -1,6 +1,6 @@
 # chez-host
 
-Questions to the system that read no file tree a caller could point elsewhere, for threaded Chez Scheme 10.4.1 on Linux with glibc and on macOS: the clock rate, page size and processor count, the host's name, account names, a file system's space, a path's owner and mode, and a reader for kernel files that tells a missing file from a refused one. It binds the C library with `foreign-procedure`, and offers the system's numbers and struct layouts that a binding of its own needs; every number and layout that differs between systems is read at build time by a small C program.
+Questions to the system that read no file tree a caller could point elsewhere, for threaded Chez Scheme 10.4.1 on Linux with glibc and on macOS: the clock rate, page size and processor count, the host's name, account names and home folders, a file system's space, a path's owner and mode, its real path and modified time, flushing a file to the disk, and a reader for kernel files that tells a missing file from a refused one. It binds the C library with `foreign-procedure`, and offers the system's numbers and struct layouts that a binding of its own needs; every number and layout that differs between systems is read at build time by a small C program.
 
 ```scheme
 (import (chezscheme) (host))
@@ -17,13 +17,18 @@ Questions to the system that read no file tree a caller could point elsewhere, f
 | `(host-clock-ticks)`, `(host-page-size)`, `(host-cpu-count)` | `sysconf`'s clock ticks per second, page size in bytes and processors online |
 | `(host-name)` | the host's name |
 | `(host-user-name uid)`, `(host-group-name gid)` | the account's name, or `#f` for an id with none; through `getpwuid_r` and `getgrgid_r`, so the system's name service is asked, which may be a network directory |
+| `(host-user-home)`, `(host-user-home name)` | the home folder of the current user, by its id, or of the named user; `#f` for an unknown user. It is the account's, not `HOME` |
 | `(host-file-system-space path)` | a `file-system-space` from `statvfs`: `file-system-space-total`, `-free` and `-available` in bytes, `-files` and `-files-free`. Raises `&i/o-file-does-not-exist`, `&i/o-file-protection` or `&i/o-filename`, naming the path, when the system refuses |
 | `(host-read-file path)` | the file's text, read to its end, as a kernel file needs (its length is 0); `#f` when the file is absent or has no value now; raises `&i/o-file-protection` when refused and `&i/o-filename` for any other failure, naming the path |
 | `(host-read-link path)` | a symbolic link's target, or `#f` and raises as `host-read-file` |
 | `(host-path-owner-and-mode path)` | a pair of the owner's user id and the mode, file type bits included, of the path itself, not of what a link names; `#f` when it cannot be read |
 | `(host-path-missing? path)` | whether the path is absent; any other failure leaves it taken to exist |
+| `(host-real-path path)` | the absolute path with every link, `.` and `..` resolved, or `#f` when a part of it is missing or cannot be read |
+| `(host-set-modified-time! path seconds)` | sets the path's modified time to `seconds` since 1970, of the path itself, not of what a link names, and leaves its access time; 0, or the errno when the system refuses |
+| `(host-sync-file! fd)`, `(host-sync-file-data! fd)` | flushes an open file, and with the first form its attributes, to the medium: `fsync` and `fdatasync` on Linux; on macOS both `F_FULLFSYNC`, since `fsync` there leaves the data in the drive's cache, or `fsync` where the file system refuses it. 0, or the errno: a caller raises for a file it promised to write, and ignores the errno for a folder, which some file systems cannot flush |
+| `(host-error-message errno)` | the system's message for an errno |
 | `stat`, `lstat-entry` | an ftype of this system's `struct stat` with fields `links`, `mode`, `uid`, `gid`, `size`, `blocks`, `modified` and `modified-nanoseconds`, and the name to bind `lstat` by (`lstat$INODE64` on x86-64 macOS, whose plain `lstat` has another layout) |
-| `s-ifmt`, `s-ifdir`, `s-ifreg`, `s-iflnk`, `af-inet`, `sock-stream`, `sol-socket`, `so-reuseaddr`, `shut-rdwr`, `eintr` | the C constants of the same names |
+| `s-ifmt`, `s-ifdir`, `s-ifreg`, `s-iflnk`, `af-inet`, `sock-stream`, `sol-socket`, `so-reuseaddr`, `shut-rdwr`, `eintr`, `enotdir`, `eisdir`, `exdev`, `enotempty` | the C constants of the same names |
 | `msg-nosignal`, `so-nosigpipe` | `MSG_NOSIGNAL`, or 0 where there is none; `SO_NOSIGPIPE`, or `#f` where there is none |
 | `sockaddr-in-size`, `sockaddr-in-length`, `sockaddr-in-family`, `sockaddr-in-family-size`, `sockaddr-in-port`, `sockaddr-in-addr` | `struct sockaddr_in`'s size and its fields' offsets, `#f` for a length field the system lacks, and the family field's width in bytes |
 | `(host-errno-kind errno)`, `(errno-kind name)` | what a failed read means, the mapping both readers use: `absent` for `ENOENT`, `ESRCH` (a process gone), and `EIO`, `ENODATA` and `EINVAL` (a device file with no value now); `denied` for `EACCES`; `error` otherwise |

@@ -4,7 +4,7 @@
     host-clock-ticks host-page-size host-cpu-count host-name
 
     ;; Accounts
-    host-user-name host-group-name
+    host-user-name host-group-name host-user-home
 
     ;; File systems
     host-file-system-space file-system-space? file-system-space-total file-system-space-free
@@ -14,7 +14,13 @@
     host-read-file host-read-link host-errno-kind errno-kind
 
     ;; Paths
-    host-path-owner-and-mode host-path-missing?
+    host-path-owner-and-mode host-path-missing? host-real-path host-set-modified-time!
+
+    ;; Durability
+    host-sync-file! host-sync-file-data!
+
+    ;; Errors
+    host-error-message enotdir eisdir exdev enotempty
 
     ;; The system's numbers and layouts
     stat lstat-entry s-ifmt s-ifdir s-ifreg s-iflnk
@@ -47,9 +53,17 @@
   (define c-readlink (foreign-procedure __collect_safe __errno "readlink" (uptr uptr size_t) ssize_t))
   (define c-statvfs (foreign-procedure __collect_safe __errno "statvfs" (uptr uptr) int))
   (define c-getpwuid-r (foreign-procedure __collect_safe "getpwuid_r" (unsigned-32 uptr uptr size_t uptr) int))
+  (define c-getpwnam-r (foreign-procedure __collect_safe "getpwnam_r" (uptr uptr uptr size_t uptr) int))
   (define c-getgrgid-r (foreign-procedure __collect_safe "getgrgid_r" (unsigned-32 uptr uptr size_t uptr) int))
+  (define c-getuid (foreign-procedure "getuid" () unsigned-32))
+  (define c-free (foreign-procedure "free" (uptr) void))
 
   (define c-lstat (foreign-procedure __collect_safe __errno lstat-entry (uptr uptr) int))
+  (define c-realpath (foreign-procedure __collect_safe realpath-entry (uptr uptr) uptr))
+  (define c-utimensat (foreign-procedure __collect_safe __errno "utimensat" (int uptr uptr int) int))
+  (define c-fsync (foreign-procedure __collect_safe __errno "fsync" (int) int))
+  (define c-fdatasync (foreign-procedure __collect_safe __errno "fdatasync" (int) int))
+  (define c-fcntl (foreign-procedure __collect_safe __errno (__varargs_after 2) "fcntl" (int int) int))
 
   (define read-only-cloexec (fxior o-rdonly o-cloexec))
   (define chunk-size 4096)
@@ -94,7 +108,7 @@
 
   ;; getpwuid and getgrgid return one static entry that two threads would
   ;; share.
-  (define (entry-name lookup id entry-size name-offset)
+  (define (entry-text lookup key entry-size text-offset)
     (call-with-foreign entry-size
       (lambda (entry)
         (call-with-foreign (foreign-sizeof 'uptr)
@@ -103,10 +117,10 @@
               (let-values ([(errno name)
                             (call-with-foreign size
                               (lambda (buffer)
-                                (let ([errno (lookup id entry buffer size found)])
+                                (let ([errno (lookup key entry buffer size found)])
                                   (values errno
                                           (and (fx= errno 0) (not (fx= (foreign-ref 'uptr found 0) 0))
-                                               (c-string->string (foreign-ref 'uptr entry name-offset)))))))])
+                                               (c-string->string (foreign-ref 'uptr entry text-offset)))))))])
                 (if (fx= errno erange) (retry (fx* size 2)) name))))))))
 
   (define (check-id who id)
@@ -115,13 +129,21 @@
 
   (define (host-user-name uid)
     (check-id 'host-user-name uid)
-    (entry-name c-getpwuid-r uid passwd-size passwd-name))
+    (entry-text c-getpwuid-r uid passwd-size passwd-name))
 
   (define (host-group-name gid)
     (check-id 'host-group-name gid)
-    (entry-name c-getgrgid-r gid group-size group-name))
+    (entry-text c-getgrgid-r gid group-size group-name))
 
-  (define (system-reason errno)
+  (define host-user-home
+    (case-lambda
+      [() (entry-text c-getpwuid-r (c-getuid) passwd-size passwd-home)]
+      [(name)
+       (unless (string? name) (assertion-violation 'host-user-home "not a user name" name))
+       (call-with-c-string name (lambda (p) (entry-text c-getpwnam-r p passwd-size passwd-home)))]))
+
+  (define (host-error-message errno)
+    (unless (fixnum? errno) (assertion-violation 'host-error-message "not an errno" errno))
     (call-with-foreign 256 (lambda (buffer) (c-string->string (c-strerror-r errno buffer 256)))))
 
   ;; Worded as Chez's own file procedures word a failure, so a user reads
@@ -133,7 +155,7 @@
                         [else (make-i/o-filename-error path)])
                       (make-who-condition who) (make-format-condition)
                       (make-message-condition "failed for ~a: ~(~a~)")
-                      (make-irritants-condition (list path (system-reason errno))))))
+                      (make-irritants-condition (list path (host-error-message errno))))))
 
   (define-record-type file-system-space
     (sealed #t)
@@ -240,6 +262,62 @@
   (define (host-path-missing? path)
     (let-values ([(found errno) (path-status 'host-path-missing? path)])
       (fx= errno enoent)))
+
+  (define (host-real-path path)
+    (check-path 'host-real-path path)
+    (call-with-c-string path
+      (lambda (p)
+        (let ([resolved (c-realpath p 0)])
+          (and (not (eqv? resolved 0))
+               (let ([text (c-string->string resolved)])
+                 (c-free resolved)
+                 text))))))
+
+  ;; Of the path itself, as host-path-owner-and-mode reads it; the access
+  ;; time is left as it is.
+  (define (host-set-modified-time! path seconds)
+    (check-path 'host-set-modified-time! path)
+    (unless (and (integer? seconds) (exact? seconds))
+      (assertion-violation 'host-set-modified-time! "not an exact integer" seconds))
+    (call-with-c-string path
+      (lambda (p)
+        (call-with-foreign (fx* 2 (ftype-sizeof timespec))
+          (lambda (times)
+            (let ([access (make-ftype-pointer timespec times)]
+                  [modified (make-ftype-pointer timespec (+ times (ftype-sizeof timespec)))])
+              (ftype-set! timespec (seconds) access 0)
+              (ftype-set! timespec (nanoseconds) access utime-omit)
+              (ftype-set! timespec (seconds) modified seconds)
+              (ftype-set! timespec (nanoseconds) modified 0))
+            (let-values ([(result errno) (c-utimensat at-fdcwd p times at-symlink-nofollow)])
+              (if (fx= result 0) 0 errno)))))))
+
+  (define (check-descriptor who fd)
+    (unless (and (fixnum? fd) (fx>= fd 0)) (assertion-violation who "not a file descriptor" fd)))
+
+  (define (call-until-done call fd)
+    (let retry ()
+      (let-values ([(result errno) (call fd)])
+        (cond
+          [(fx= result 0) 0]
+          [(fx= errno eintr) (retry)]
+          [else errno]))))
+
+  ;; A file system that cannot flush the drive, such as SMB, refuses
+  ;; F_FULLFSYNC but still takes fsync.
+  (define (full-sync fd)
+    (let ([errno (call-until-done (lambda (fd) (c-fcntl fd f-fullfsync)) fd)])
+      (if (fx= errno enotsup) (call-until-done c-fsync fd) errno)))
+
+  (define (host-sync-file! fd)
+    (check-descriptor 'host-sync-file! fd)
+    (if f-fullfsync (full-sync fd) (call-until-done c-fsync fd)))
+
+  ;; Where the drive's cache is flushed only by F_FULLFSYNC, nothing
+  ;; cheaper flushes the data alone.
+  (define (host-sync-file-data! fd)
+    (check-descriptor 'host-sync-file-data! fd)
+    (if f-fullfsync (full-sync fd) (call-until-done c-fdatasync fd)))
 
   (record-writer (record-type-descriptor file-system-space)
     (lambda (s p wr)

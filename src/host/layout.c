@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 
 #define CONSTANT(name, value) printf("(define %s %lld)\n", name, (long long)(value))
@@ -22,9 +23,13 @@
    program sees; a lookup of plain "lstat" finds the older call, whose
    layout differs. */
 #define LSTAT_ENTRY "lstat" __DARWIN_SUF_64_BIT_INO_T
+/* The headers bind realpath to this name on both machines; the plain
+   name is an older call. */
+#define REALPATH_ENTRY "realpath" __DARWIN_SUF_EXTSN
 #else
 #define MTIME st_mtim
 #define LSTAT_ENTRY "lstat"
+#define REALPATH_ENTRY "realpath"
 #endif
 
 struct field {
@@ -95,13 +100,25 @@ static void statvfs_ftype(void)
     ftype("statvfs", fields, sizeof fields / sizeof fields[0], sizeof(struct statvfs));
 }
 
+static void timespec_ftype(void)
+{
+    struct field fields[] = {
+        FIELD(struct timespec, "seconds", tv_sec),
+        FIELD(struct timespec, "nanoseconds", tv_nsec),
+    };
+    ftype("timespec", fields, sizeof fields / sizeof fields[0], sizeof(struct timespec));
+}
+
 int main(void)
 {
     printf("(define lstat-entry \"%s\")\n", LSTAT_ENTRY);
+    printf("(define realpath-entry \"%s\")\n", REALPATH_ENTRY);
     stat_ftype();
     statvfs_ftype();
+    timespec_ftype();
     printf("(define passwd-size %zu)\n", sizeof(struct passwd));
     OFFSET("passwd-name", struct passwd, pw_name);
+    OFFSET("passwd-home", struct passwd, pw_dir);
     printf("(define group-size %zu)\n", sizeof(struct group));
     OFFSET("group-name", struct group, gr_name);
     /* glibc's strerror_r returns the message, which need not be in the
@@ -122,6 +139,16 @@ int main(void)
 
     CONSTANT("o-rdonly", O_RDONLY);
     CONSTANT("o-cloexec", O_CLOEXEC);
+    CONSTANT("at-fdcwd", AT_FDCWD);
+    CONSTANT("at-symlink-nofollow", AT_SYMLINK_NOFOLLOW);
+    CONSTANT("utime-omit", UTIME_OMIT);
+    /* macOS's fsync leaves the data in the drive's cache; F_FULLFSYNC asks
+       the drive to write it to the medium. */
+#ifdef F_FULLFSYNC
+    CONSTANT("f-fullfsync", F_FULLFSYNC);
+#else
+    printf("(define f-fullfsync #f)\n");
+#endif
 
     CONSTANT("enoent", ENOENT);
     CONSTANT("esrch", ESRCH);
@@ -131,6 +158,11 @@ int main(void)
     CONSTANT("einval", EINVAL);
     CONSTANT("erange", ERANGE);
     CONSTANT("enodata", ENODATA);
+    CONSTANT("enotsup", ENOTSUP);
+    CONSTANT("enotdir", ENOTDIR);
+    CONSTANT("eisdir", EISDIR);
+    CONSTANT("exdev", EXDEV);
+    CONSTANT("enotempty", ENOTEMPTY);
 
     CONSTANT("af-inet", AF_INET);
     CONSTANT("sock-stream", SOCK_STREAM);
