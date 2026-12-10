@@ -100,7 +100,7 @@
 (define c-getuid (foreign-procedure "getuid" () unsigned-32))
 
 (define-record-type system-layout
-  (fields stat-size stat-offsets lstat-entry constants sockaddr-in internals paths))
+  (fields stat-size stat-offsets lstat-entry constants sockaddr-in internals paths opening))
 
 ;; From each system's headers: struct stat's size and the offsets of its
 ;; links, mode, uid, gid, size, blocks, modified and modified-nanoseconds
@@ -113,7 +113,9 @@
 ;; f_frsize, f_blocks, f_bfree, f_bavail, f_files and f_ffree; then the
 ;; name realpath is bound by, struct passwd's home offset, struct
 ;; timespec's size and offsets, AT_FDCWD, AT_SYMLINK_NOFOLLOW, UTIME_OMIT,
-;; F_FULLFSYNC, ENOTSUP, ENOTDIR, EISDIR, EXDEV and ENOTEMPTY.
+;; F_FULLFSYNC, ENOTSUP, ENOTDIR, EISDIR, EXDEV and ENOTEMPTY; then the names
+;; stat and fstat are bound by, O_NONBLOCK, O_NOCTTY, F_GETFL, F_SETFL,
+;; ENXIO, ENODEV and EOPNOTSUPP.
 (define layouts
   (let ([linux-constants '(2 1 1 2 2 4 #x4000 #f)]
         [linux-sockaddr-in '(16 #f 0 2 2 4)]
@@ -123,15 +125,17 @@
         [macos-sockaddr-in '(16 0 1 1 2 4)]
         [macos-internals '(72 0 32 0 #f 3 29 58 64 (8 16 20 24 28 32))]
         [linux-paths '("realpath" 32 (16 0 8) -100 #x100 #x3ffffffe #f 95 20 21 18 39)]
-        [macos-paths '("realpath$DARWIN_EXTSN" 48 (16 0 8) -2 #x20 -2 51 45 20 21 18 66)])
+        [macos-paths '("realpath$DARWIN_EXTSN" 48 (16 0 8) -2 #x20 -2 51 45 20 21 18 66)]
+        [linux-opening '("stat" "fstat" #x800 #x100 3 4 6 19 95)]
+        [macos-opening '(4 #x20000 3 4 6 19 102)])
     `([ta6le . ,(make-system-layout 144 '(16 24 28 32 48 64 88 96) "lstat" linux-constants linux-sockaddr-in
-                  linux-internals linux-paths)]
+                  linux-internals linux-paths linux-opening)]
       [tarm64le . ,(make-system-layout 128 '(20 16 24 28 48 64 88 96) "lstat" linux-constants linux-sockaddr-in
-                     linux-internals linux-paths)]
+                     linux-internals linux-paths linux-opening)]
       [ta6osx . ,(make-system-layout 144 macos-stat-offsets "lstat$INODE64" macos-constants macos-sockaddr-in
-                   macos-internals macos-paths)]
+                   macos-internals macos-paths `("stat$INODE64" "fstat$INODE64" ,@macos-opening))]
       [tarm64osx . ,(make-system-layout 144 macos-stat-offsets "lstat" macos-constants macos-sockaddr-in
-                      macos-internals macos-paths)])))
+                      macos-internals macos-paths `("stat" "fstat" ,@macos-opening))])))
 
 (define generated-internals
   (let ()
@@ -153,6 +157,11 @@
                   (ftype-pointer-address (ftype-&ref timespec (nanoseconds) t)))
             at-fdcwd at-symlink-nofollow utime-omit f-fullfsync enotsup enotdir eisdir exdev enotempty))))
 
+(define generated-opening
+  (let ()
+    (include "build/host/layout.ss")
+    (list stat-entry fstat-entry o-nonblock o-noctty f-getfl f-setfl enxio enodev eopnotsupp)))
+
 (test "the generated numbers and layouts are the ones the system's headers give"
   (let ([layout (cond [(assq (machine-type) layouts) => cdr] [else #f])]
         [s (make-ftype-pointer stat 0)])
@@ -172,7 +181,8 @@
         (list sockaddr-in-size sockaddr-in-length sockaddr-in-family sockaddr-in-family-size
               sockaddr-in-port sockaddr-in-addr))
       (check-equal? (system-layout-internals layout) generated-internals)
-      (check-equal? (system-layout-paths layout) generated-paths))))
+      (check-equal? (system-layout-paths layout) generated-paths)
+      (check-equal? (system-layout-opening layout) generated-opening))))
 
 (test "a path's owner and mode are read through the generated layout, without following a link"
   (let ([file (in-folder "mode")] [link (in-folder "link")])
@@ -271,4 +281,259 @@
       (check-equal? "written" (unbox result)))
     (delete-file fifo)))
 
+(define c-socket (foreign-procedure "socket" (int int int) int))
+(define c-bind (foreign-procedure "bind" (int u8* int) int))
+(define c-read (foreign-procedure "read" (int u8* size_t) ssize_t))
+(define c-write (foreign-procedure "write" (int u8* size_t) ssize_t))
+(define c-linkat (foreign-procedure "linkat" (int string int string int) int))
+(define c-rename (foreign-procedure "rename" (string string) int))
+(define c-fcntl (foreign-procedure (__varargs_after 2) "fcntl" (int int int) int))
+(define c-signal (foreign-procedure "signal" (int uptr) uptr))
+
+(define macos? (not linux?))
+(define o-wronly 1)
+(define f-getfd 1)
+(define fd-cloexec 1)
+(define o-nonblock (if macos? 4 #o4000))
+(define at-fdcwd (if macos? -2 -100))
+
+(define (open-descriptors)
+  (length (directory-list (if linux? "/proc/self/fd" "/dev/fd"))))
+
+(define (write-file! path text)
+  (call-with-port (open-file-output-port path (file-options no-fail))
+    (lambda (p) (put-bytevector p (string->utf8 text)))))
+
+(define (symlink! target link) (check-equal? 0 (system (format "ln -s '~a' '~a'" target link))))
+
+;; macOS's sockaddr_un starts with its length, then a one-byte family;
+;; Linux's with a two-byte family. AF_UNIX and SOCK_STREAM are 1 on both.
+(define (bound-socket path)
+  (let* ([name (string->utf8 path)] [n (bytevector-length name)] [address (make-bytevector (+ n 3) 0)]
+         [fd (c-socket 1 1 0)])
+    (if macos?
+        (begin (bytevector-u8-set! address 0 (+ n 3)) (bytevector-u8-set! address 1 1))
+        (bytevector-u16-native-set! address 0 1))
+    (bytevector-copy! name 0 address 2 n)
+    (check-equal? 0 (c-bind fd address (bytevector-length address)))
+    fd))
+
+(define (bytevector-slice bv n)
+  (let ([slice (make-bytevector n)])
+    (bytevector-copy! bv 0 slice 0 n)
+    slice))
+
+(define (opened-bytes path)
+  (let ([port (host-open-regular-file path)])
+    (and port (call-with-port port get-bytevector-all))))
+
+(define (refusal thunk)
+  (guard (c [(i/o-file-does-not-exist-error? c) 'does-not-exist]
+            [(i/o-file-protection-error? c) 'protection]
+            [(i/o-filename-error? c) 'filename])
+    (thunk)
+    'none))
+
+(define plain (in-folder "plain"))
+(define empty (in-folder "empty"))
+(define fifo (in-folder "open-fifo"))
+(define socket-path (in-folder "socket"))
+(define unreadable (in-folder "unreadable"))
+(define links
+  (map (lambda (name target) (cons (in-folder name) target))
+       '("to-plain" "to-folder" "to-fifo" "to-null" "to-zero" "dangling" "loop-a" "loop-b")
+       (list plain folder fifo "/dev/null" "/dev/zero" (in-folder "missing") (in-folder "loop-b") (in-folder "loop-a"))))
+(define root? (eqv? 0 (c-getuid)))
+
+(write-file! plain "plain\n")
+(write-file! empty "")
+(write-file! unreadable "secret\n")
+(chmod unreadable #o000)
+(check-equal? 0 (c-mkfifo fifo #o600))
+(for-each (lambda (l) (symlink! (cdr l) (car l))) links)
+(define socket-fd (bound-socket socket-path))
+
+(test "a regular file opens as a blocking port on its bytes"
+  (let ([port (host-open-regular-file plain)])
+    (check (and (binary-port? port) (input-port? port)))
+    (check-equal? #f (port-nonblocking? port))
+    (check-equal? fd-cloexec (fxand fd-cloexec (c-fcntl (port-file-descriptor port) f-getfd 0)))
+    (check-equal? 6 (port-length port))
+    (check-equal? (string->utf8 "plain\n") (get-bytevector-all port))
+    (close-port port))
+  (let ([port (host-open-regular-file empty)])
+    (check-equal? 0 (port-length port))
+    (check (eof-object? (get-bytevector-all port)))
+    (close-port port))
+  (check-raises assertion-violation? (host-open-regular-file 'path)))
+
+(test "a folder gives #f"
+  (check-equal? #f (host-open-regular-file folder)))
+
+(test "a link is judged by its target"
+  (check-equal? (string->utf8 "plain\n") (opened-bytes (in-folder "to-plain")))
+  (for-each (lambda (name) (check-equal? #f (host-open-regular-file (in-folder name))))
+    '("to-folder" "to-fifo" "to-null" "to-zero"))
+  (check-equal? 'does-not-exist (refusal (lambda () (host-open-regular-file (in-folder "dangling")))))
+  (check-equal? 'filename (refusal (lambda () (host-open-regular-file (in-folder "loop-a"))))))
+
+(define (fifo-ends)
+  (let* ([reader (c-open fifo o-nonblock)] [writer (c-open fifo (fxior o-wronly o-nonblock))])
+    (check (fx>= reader 0))
+    (check (fx>= writer 0))
+    (values reader writer)))
+
+;; Only Linux shows that a process waits in its open of a FIFO.
+(define (waiting-in-open? pid)
+  (equal? "wait_for_partner" (host-read-file (format "/proc/~a/wchan" pid))))
+
+;; #t, or what the process waited in when it did not wait in the open
+;; within 30 s, as on a kernel that names the wait otherwise.
+(define (waited-in-open pid)
+  (let ([deadline (add-duration (current-time) (make-time 'time-duration 0 30))])
+    (let wait ()
+      (cond
+        [(waiting-in-open? pid) #t]
+        [(time<? deadline (current-time)) (host-read-file (format "/proc/~a/wchan" pid))]
+        [else (wait)]))))
+
+(test "a FIFO gives #f at once, with or without a writer"
+  (check-equal? #f (host-open-regular-file fifo))
+  (let-values ([(reader writer) (fifo-ends)])
+    (check-equal? 4 (c-write writer (string->utf8 "kept") 4))
+    (check-equal? #f (host-open-regular-file fifo))
+    (let ([buffer (make-bytevector 16)])
+      (check-equal? 4 (c-read reader buffer 16))
+      (check-equal? "kept" (utf8->string (bytevector-slice buffer 4))))
+    (c-close writer)
+    (c-close reader))
+  (when linux?
+    (let-values ([(to from errors pid)
+                  (open-process-ports (format "exec printf kept > '~a'" fifo) (buffer-mode block) (native-transcoder))])
+      (check-equal? #t (waited-in-open pid))
+      (check-equal? #f (host-open-regular-file fifo))
+      (check (waiting-in-open? pid))
+      (let ([port (open-fd-input-port (c-open fifo o-nonblock))])
+        (set-port-nonblocking! port #f)
+        (check-equal? (string->utf8 "kept") (get-bytevector-all port))
+        (close-port port))
+      (for-each close-port (list to from errors)))))
+
+(test "a socket gives #f"
+  (check-equal? #f (host-open-regular-file socket-path)))
+
+(define block-device
+  (let ([found (words (command-output "find /dev -maxdepth 1 -type b 2>/dev/null"))])
+    (and (pair? found) (car found))))
+
+(test "a device gives #f"
+  (for-each (lambda (device) (check-equal? #f (host-open-regular-file device)))
+    (if block-device
+        (list "/dev/null" "/dev/zero" "/dev/tty" block-device)
+        (list "/dev/null" "/dev/zero" "/dev/tty"))))
+
+(test "a missing file raises a does-not-exist error naming the path"
+  (check-equal? (list (in-folder "missing") "No such file or directory")
+    (guard (c [(i/o-file-does-not-exist-error? c) (condition-irritants c)])
+      (host-open-regular-file (in-folder "missing")))))
+
+(unless root?
+  (test "an unreadable file raises a protection error"
+    (check-equal? (list unreadable (host-error-message 13))
+      (guard (c [(i/o-file-protection-error? c) (condition-irritants c)])
+        (host-open-regular-file unreadable)))))
+
+(test "a path swapped between kinds never waits"
+  (let ([target (in-folder "swapped")] [staging (in-folder "swapping")] [stop (box #f)]
+        [sources (vector plain fifo plain socket-path plain (in-folder "to-zero"))]
+        [before (open-descriptors)])
+    (check-equal? 0 (c-linkat at-fdcwd plain at-fdcwd target 0))
+    ;; rename does nothing when both names are links to one file, so each
+    ;; source differs from the one before, the first from plain. Plain comes
+    ;; before each other kind, so a call whose stat finds plain opens it.
+    (let ([swapper (fork-thread
+                     (lambda ()
+                       (let loop ([i 1])
+                         (unless (unbox stop)
+                           (c-linkat at-fdcwd (vector-ref sources (mod i (vector-length sources))) at-fdcwd staging 0)
+                           (c-rename staging target)
+                           (loop (+ i 1))))))])
+      (let loop ([i 0] [ports 0] [refusals 0] [others 0])
+        (if (= i 20000)
+            (begin
+              (set-box! stop #t)
+              (thread-join swapper)
+              (check (> ports 0))
+              (check (> refusals 0))
+              (check-equal? 0 others)
+              (check-equal? before (open-descriptors)))
+            (let* ([port (host-open-regular-file target)]
+                   [bytes (and port (call-with-port port (lambda (port) (get-bytevector-n port 16))))])
+              (loop (+ i 1) (if port (+ ports 1) ports) (if port refusals (+ refusals 1))
+                (if (and port (not (equal? bytes (string->utf8 "plain\n")))) (+ others 1) others))))))
+    (delete-file target)))
+
+(define sigio 29)
+(define sig-ign 1)
+(define f-setlease 1024)
+(define f-wrlck 1)
+(define eagain 11)
+
+(when linux?
+  (test "a file under another program's write lease raises at once with the system's message"
+    ;; The lease's holder is sent SIGIO when the lease is broken, which
+    ;; would end this process.
+    (c-signal sigio sig-ign)
+    (let ([leased (in-folder "leased")])
+      (write-file! leased "leased\n")
+      (let ([fd (c-open leased 0)])
+        (check-equal? 0 (c-fcntl fd f-setlease f-wrlck))
+        (check-equal? (list leased (host-error-message eagain))
+          (guard (c [(and (i/o-filename-error? c) (not (i/o-file-does-not-exist-error? c))
+                          (not (i/o-file-protection-error? c)))
+                     (condition-irritants c)])
+            (let ([port (host-open-regular-file leased)])
+              (when port (close-port port))
+              'opened)))
+        (c-close fd))
+      (delete-file leased))))
+
+;; A device the user may not open is left out: Python opens it and is
+;; refused, where the stat before the open answers #f.
+(test "each kind's answer is Python's from os.open with O_NONBLOCK and os.fstat"
+  (let ([script (in-folder "verdicts.py")]
+        [paths (append (list plain empty folder fifo socket-path "/dev/null" "/dev/zero" "/dev/tty" (in-folder "missing"))
+                       (map car links)
+                       (if root? '() (list unreadable)))])
+    (write-file! script
+      (string-append
+        "import errno, os, stat, sys\n"
+        "for path in sys.argv[1:]:\n"
+        "    try:\n"
+        "        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)\n"
+        "    except OSError as e:\n"
+        "        print(errno.errorcode[e.errno])\n"
+        "        continue\n"
+        "    print('regular' if stat.S_ISREG(os.fstat(fd).st_mode) else 'other')\n"
+        "    os.close(fd)\n"))
+    (check-equal?
+      (map (lambda (word)
+             (cond
+               [(member word '("ENXIO" "ENODEV" "EOPNOTSUPP" "ENOTSUP")) "other"]
+               [(member word '("regular" "other" "ENOENT" "EACCES")) word]
+               [else "error"]))
+           (words (command-output
+                    (apply string-append "python3 " script (map (lambda (path) (format " '~a'" path)) paths)))))
+      (map (lambda (path)
+             (guard (c [(i/o-file-does-not-exist-error? c) "ENOENT"]
+                       [(i/o-file-protection-error? c) "EACCES"]
+                       [(i/o-filename-error? c) "error"])
+               (let ([port (host-open-regular-file path)])
+                 (if port (begin (close-port port) "regular") "other"))))
+           paths))
+    (delete-file script)))
+
+(c-close socket-fd)
+(chmod unreadable #o600)
+(for-each delete-file (append (list plain empty fifo socket-path unreadable) (map car links)))
 (delete-directory folder)

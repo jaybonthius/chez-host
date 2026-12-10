@@ -14,7 +14,7 @@
     host-read-file host-read-link host-errno-kind errno-kind
 
     ;; Paths
-    host-path-owner-and-mode host-path-missing? host-real-path host-set-modified-time!
+    host-open-regular-file host-path-owner-and-mode host-path-missing? host-real-path host-set-modified-time!
 
     ;; Durability
     host-sync-file! host-sync-file-data!
@@ -44,11 +44,11 @@
             (strerror-r errno buffer size)
             buffer))))
   (define c-memcpy (foreign-procedure "memcpy" (u8* uptr size_t) uptr))
-  (define c-close (foreign-procedure "close" (int) int))
   ;; Each call can wait, on a network directory, a dead network mount or a
   ;; device a kernel file reads from, so it lets other threads collect
   ;; meanwhile and takes only integers and foreign memory.
   (define c-open (foreign-procedure __collect_safe __errno "open" (uptr int) int))
+  (define c-close (foreign-procedure __collect_safe "close" (int) int))
   (define c-read (foreign-procedure __collect_safe __errno "read" (int uptr size_t) ssize_t))
   (define c-readlink (foreign-procedure __collect_safe __errno "readlink" (uptr uptr size_t) ssize_t))
   (define c-statvfs (foreign-procedure __collect_safe __errno "statvfs" (uptr uptr) int))
@@ -58,14 +58,20 @@
   (define c-getuid (foreign-procedure "getuid" () unsigned-32))
   (define c-free (foreign-procedure "free" (uptr) void))
 
+  (define c-stat (foreign-procedure __collect_safe __errno stat-entry (uptr uptr) int))
+  (define c-fstat (foreign-procedure __collect_safe __errno fstat-entry (int uptr) int))
   (define c-lstat (foreign-procedure __collect_safe __errno lstat-entry (uptr uptr) int))
   (define c-realpath (foreign-procedure __collect_safe realpath-entry (uptr uptr) uptr))
   (define c-utimensat (foreign-procedure __collect_safe __errno "utimensat" (int uptr uptr int) int))
   (define c-fsync (foreign-procedure __collect_safe __errno "fsync" (int) int))
   (define c-fdatasync (foreign-procedure __collect_safe __errno "fdatasync" (int) int))
   (define c-fcntl (foreign-procedure __collect_safe __errno (__varargs_after 2) "fcntl" (int int) int))
+  (define c-fcntl-int (foreign-procedure __collect_safe __errno (__varargs_after 2) "fcntl" (int int int) int))
 
   (define read-only-cloexec (fxior o-rdonly o-cloexec))
+  ;; A FIFO or device swapped in after the stat opens without waiting for a
+  ;; writer, and a terminal does not become the controlling one.
+  (define read-only-nonblocking (fxior o-rdonly o-nonblock o-noctty o-cloexec))
   (define chunk-size 4096)
 
   (define clock-ticks (c-sysconf sc-clk-tck))
@@ -248,6 +254,68 @@
               [text text]
               [(fx= n size) (loop (fx* size 2))]
               [else (failed 'host-read-link path errno)]))))))
+
+  ;; A FUSE daemon that honours an interrupt answers the call with EINTR.
+  (define (retrying call)
+    (let retry ()
+      (let-values ([(result errno) (call)])
+        (if (and (fx< result 0) (fx= errno eintr))
+            (retry)
+            (values result errno)))))
+
+  (define (regular-status? status)
+    (fx= (fxand s-ifmt (ftype-ref stat (mode) (make-ftype-pointer stat status))) s-ifreg))
+
+  ;; Only a socket or a device, which the path became since its stat, gives
+  ;; these to this open.
+  (define special-file-errnos (list enxio enodev eopnotsupp))
+
+  ;; The stat keeps a FIFO or device from being opened at all, which would
+  ;; release a writer waiting on the FIFO or run the device's driver; the
+  ;; fstat refuses one swapped in after it.
+  (define (host-open-regular-file path)
+    (check-path 'host-open-regular-file path)
+    (call-with-c-string path
+      (lambda (p)
+        (call-with-foreign (ftype-sizeof stat)
+          (lambda (status)
+            (let-values ([(result errno) (retrying (lambda () (c-stat p status)))])
+              (unless (fx= result 0) (raise-path-error 'host-open-regular-file path errno)))
+            (and (regular-status? status) (open-regular p path status)))))))
+
+  ;; A raise from a timer that landed after the open would leave the
+  ;; descriptor open, and a winder cannot close it once, since the raise can
+  ;; land in the winder as well. Interrupts are held for a few steps of
+  ;; Scheme only: a thread waiting in a call is beyond them anyway.
+  (define (open-regular p path status)
+    (let-values ([(port errno) (with-interrupts-disabled (open-descriptor p status))])
+      (if errno (raise-path-error 'host-open-regular-file path errno) port)))
+
+  (define (open-descriptor p status)
+    (let-values ([(fd errno) (retrying (lambda () (c-open p read-only-nonblocking)))])
+      (cond
+        [(fx>= fd 0) (descriptor-port fd status)]
+        [(memv errno special-file-errnos) (values #f #f)]
+        [else (values #f errno)])))
+
+  ;; A port over a descriptor left non-blocking is a non-blocking port,
+  ;; whose read may return no bytes before the end.
+  (define (descriptor-port fd status)
+    (define (closed errno)
+      (c-close fd)
+      (values #f errno))
+    (let-values ([(result errno) (retrying (lambda () (c-fstat fd status)))])
+      (cond
+        [(not (fx= result 0)) (closed errno)]
+        [(not (regular-status? status)) (closed #f)]
+        [else
+         (let-values ([(flags errno) (c-fcntl fd f-getfl)])
+           (if (fx< flags 0)
+               (closed errno)
+               (let-values ([(result errno) (c-fcntl-int fd f-setfl (fxand flags (fxnot o-nonblock)))])
+                 (if (fx= result 0)
+                     (values (open-fd-input-port fd (buffer-mode block)) #f)
+                     (closed errno)))))])))
 
   ;; A symbolic link is read as itself, so a folder that is a link to
   ;; another user's is not taken for the user's own.

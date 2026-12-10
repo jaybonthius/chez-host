@@ -19,15 +19,19 @@
 
 #ifdef __APPLE__
 #define MTIME st_mtimespec
-/* On x86-64 the headers bind lstat to lstat$INODE64, whose struct stat this
-   program sees; a lookup of plain "lstat" finds the older call, whose
-   layout differs. */
+/* On x86-64 the headers bind stat, fstat and lstat to stat$INODE64 and the
+   like, whose struct stat this program sees; a lookup of a plain name finds
+   the older call, whose layout differs. */
+#define STAT_ENTRY "stat" __DARWIN_SUF_64_BIT_INO_T
+#define FSTAT_ENTRY "fstat" __DARWIN_SUF_64_BIT_INO_T
 #define LSTAT_ENTRY "lstat" __DARWIN_SUF_64_BIT_INO_T
 /* The headers bind realpath to this name on both machines; the plain
    name is an older call. */
 #define REALPATH_ENTRY "realpath" __DARWIN_SUF_EXTSN
 #else
 #define MTIME st_mtim
+#define STAT_ENTRY "stat"
+#define FSTAT_ENTRY "fstat"
 #define LSTAT_ENTRY "lstat"
 #define REALPATH_ENTRY "realpath"
 #endif
@@ -111,6 +115,8 @@ static void timespec_ftype(void)
 
 int main(void)
 {
+    printf("(define stat-entry \"%s\")\n", STAT_ENTRY);
+    printf("(define fstat-entry \"%s\")\n", FSTAT_ENTRY);
     printf("(define lstat-entry \"%s\")\n", LSTAT_ENTRY);
     printf("(define realpath-entry \"%s\")\n", REALPATH_ENTRY);
     stat_ftype();
@@ -139,6 +145,10 @@ int main(void)
 
     CONSTANT("o-rdonly", O_RDONLY);
     CONSTANT("o-cloexec", O_CLOEXEC);
+    CONSTANT("o-nonblock", O_NONBLOCK);
+    CONSTANT("o-noctty", O_NOCTTY);
+    CONSTANT("f-getfl", F_GETFL);
+    CONSTANT("f-setfl", F_SETFL);
     CONSTANT("at-fdcwd", AT_FDCWD);
     CONSTANT("at-symlink-nofollow", AT_SYMLINK_NOFOLLOW);
     CONSTANT("utime-omit", UTIME_OMIT);
@@ -163,6 +173,9 @@ int main(void)
     CONSTANT("eisdir", EISDIR);
     CONSTANT("exdev", EXDEV);
     CONSTANT("enotempty", ENOTEMPTY);
+    CONSTANT("enxio", ENXIO);
+    CONSTANT("enodev", ENODEV);
+    CONSTANT("eopnotsupp", EOPNOTSUPP);
 
     CONSTANT("af-inet", AF_INET);
     CONSTANT("sock-stream", SOCK_STREAM);

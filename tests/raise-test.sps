@@ -31,3 +31,38 @@
             (host-error-message 2)
             (host-user-name 0)))))
     (check (string? (host-real-path folder)))))
+
+(define c-mkfifo (foreign-procedure "mkfifo" (string int) int))
+
+(define (open-descriptors)
+  (length (directory-list (if (file-directory? "/proc/self/fd") "/proc/self/fd" "/dev/fd"))))
+
+;; A port the test drops when a raise lands between its open and its close
+;; is closed by the collector, so the count is taken after a collection.
+(test "a raise that lands inside an open and is re-raised by a guard leaves no descriptor open and closes none twice"
+  (let* ([folder (format "~a/chez-host-raise-~a" (or (getenv "TMPDIR") "/tmp") (get-process-id))]
+         [plain (string-append folder "/plain")]
+         [fifo (string-append folder "/fifo")]
+         [bytes (string->utf8 "plain\n")])
+    (mkdir folder)
+    (call-with-port (open-file-output-port plain) (lambda (p) (put-bytevector p bytes)))
+    (check-equal? 0 (c-mkfifo fifo #o600))
+    (let ([earlier (open-file-input-port plain)] [wrong 0])
+      (collect (collect-maximum-generation))
+      (let ([before (open-descriptors)])
+        (do ([k 0 (+ k 1)]) ((= k 2000))
+          (raised-during k
+            (lambda ()
+              (do ([i 0 (+ i 1)]) ((= i 100))
+                (let ([port (host-open-regular-file plain)])
+                  (unless (equal? bytes (get-bytevector-all port)) (set! wrong (+ wrong 1)))
+                  (close-port port))
+                (host-open-regular-file fifo)))))
+        (collect (collect-maximum-generation))
+        (check-equal? before (open-descriptors)))
+      (check-equal? 0 wrong)
+      (check-equal? bytes (get-bytevector-all earlier))
+      (close-port earlier))
+    (delete-file plain)
+    (delete-file fifo)
+    (delete-directory folder)))
