@@ -66,3 +66,20 @@
     (delete-file plain)
     (delete-file fifo)
     (delete-directory folder)))
+
+(test "a raise that lands inside a create and is re-raised by a guard leaves no descriptor open"
+  (let* ([folder (format "~a/chez-host-create-~a" (or (getenv "TMPDIR") "/tmp") (get-process-id))]
+         [path (string-append folder "/new")])
+    (mkdir folder)
+    (collect (collect-maximum-generation))
+    (let ([before (open-descriptors)])
+      (do ([k 0 (+ k 1)]) ((= k 2000))
+        (raised-during k
+          (lambda ()
+            (do ([i 0 (+ i 1)]) ((= i 100))
+              (delete-file path)
+              (close-port (host-open-new-file path #o600))))))
+      (collect (collect-maximum-generation))
+      (check-equal? before (open-descriptors)))
+    (delete-file path)
+    (delete-directory folder)))

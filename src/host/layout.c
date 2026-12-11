@@ -144,6 +144,9 @@ int main(void)
     CONSTANT("s-iflnk", S_IFLNK);
 
     CONSTANT("o-rdonly", O_RDONLY);
+    CONSTANT("o-wronly", O_WRONLY);
+    CONSTANT("o-creat", O_CREAT);
+    CONSTANT("o-excl", O_EXCL);
     CONSTANT("o-cloexec", O_CLOEXEC);
     CONSTANT("o-nonblock", O_NONBLOCK);
     CONSTANT("o-noctty", O_NOCTTY);
@@ -176,6 +179,7 @@ int main(void)
     CONSTANT("enxio", ENXIO);
     CONSTANT("enodev", ENODEV);
     CONSTANT("eopnotsupp", EOPNOTSUPP);
+    CONSTANT("eexist", EEXIST);
 
     CONSTANT("af-inet", AF_INET);
     CONSTANT("sock-stream", SOCK_STREAM);

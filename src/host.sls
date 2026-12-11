@@ -14,7 +14,7 @@
     host-read-file host-read-link host-errno-kind errno-kind
 
     ;; Paths
-    host-open-regular-file host-path-owner-and-mode host-path-missing? host-real-path host-set-modified-time!
+    host-open-regular-file host-open-new-file host-path-owner-and-mode host-path-missing? host-real-path host-set-modified-time!
 
     ;; Durability
     host-sync-file! host-sync-file-data!
@@ -67,11 +67,13 @@
   (define c-fdatasync (foreign-procedure __collect_safe __errno "fdatasync" (int) int))
   (define c-fcntl (foreign-procedure __collect_safe __errno (__varargs_after 2) "fcntl" (int int) int))
   (define c-fcntl-int (foreign-procedure __collect_safe __errno (__varargs_after 2) "fcntl" (int int int) int))
+  (define c-open-new (foreign-procedure __collect_safe __errno (__varargs_after 2) "open" (uptr int int) int))
 
   (define read-only-cloexec (fxior o-rdonly o-cloexec))
   ;; A FIFO or device swapped in after the stat opens without waiting for a
   ;; writer, and a terminal does not become the controlling one.
   (define read-only-nonblocking (fxior o-rdonly o-nonblock o-noctty o-cloexec))
+  (define write-only-new (fxior o-wronly o-creat o-excl o-cloexec))
   (define chunk-size 4096)
 
   (define clock-ticks (c-sysconf sc-clk-tck))
@@ -316,6 +318,32 @@
                  (if (fx= result 0)
                      (values (open-fd-input-port fd (buffer-mode block)) #f)
                      (closed errno)))))])))
+
+  ;; With O_EXCL the open makes the file or fails, a link at the name
+  ;; included, so no check of its kind follows. A raise from a timer between
+  ;; the open and the port would leave the descriptor open.
+  (define host-open-new-file
+    (case-lambda
+      [(path mode) (host-open-new-file path mode (buffer-mode block))]
+      [(path mode b-mode)
+       (check-path 'host-open-new-file path)
+       (unless (and (fixnum? mode) (fx<= 0 mode #o7777))
+         (assertion-violation 'host-open-new-file "not a file mode" mode))
+       ;; open-fd-output-port would refuse it only once the file was made.
+       (unless (buffer-mode? b-mode)
+         (assertion-violation 'host-open-new-file "not a buffer mode" b-mode))
+       (call-with-c-string path
+         (lambda (p)
+           (let-values ([(port errno)
+                         (with-interrupts-disabled
+                           (let-values ([(fd errno) (retrying (lambda () (c-open-new p write-only-new mode)))])
+                             (if (fx>= fd 0)
+                                 (values (open-fd-output-port fd b-mode) #f)
+                                 (values #f errno))))])
+             (cond
+               [port port]
+               [(fx= errno eexist) #f]
+               [else (raise-path-error 'host-open-new-file path errno)]))))]))
 
   ;; A symbolic link is read as itself, so a folder that is a link to
   ;; another user's is not taken for the user's own.

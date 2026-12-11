@@ -100,7 +100,7 @@
 (define c-getuid (foreign-procedure "getuid" () unsigned-32))
 
 (define-record-type system-layout
-  (fields stat-size stat-offsets lstat-entry constants sockaddr-in internals paths opening))
+  (fields stat-size stat-offsets lstat-entry constants sockaddr-in internals paths opening creating))
 
 ;; From each system's headers: struct stat's size and the offsets of its
 ;; links, mode, uid, gid, size, blocks, modified and modified-nanoseconds
@@ -115,7 +115,7 @@
 ;; timespec's size and offsets, AT_FDCWD, AT_SYMLINK_NOFOLLOW, UTIME_OMIT,
 ;; F_FULLFSYNC, ENOTSUP, ENOTDIR, EISDIR, EXDEV and ENOTEMPTY; then the names
 ;; stat and fstat are bound by, O_NONBLOCK, O_NOCTTY, F_GETFL, F_SETFL,
-;; ENXIO, ENODEV and EOPNOTSUPP.
+;; ENXIO, ENODEV and EOPNOTSUPP; then O_WRONLY, O_CREAT, O_EXCL and EEXIST.
 (define layouts
   (let ([linux-constants '(2 1 1 2 2 4 #x4000 #f)]
         [linux-sockaddr-in '(16 #f 0 2 2 4)]
@@ -127,15 +127,17 @@
         [linux-paths '("realpath" 32 (16 0 8) -100 #x100 #x3ffffffe #f 95 20 21 18 39)]
         [macos-paths '("realpath$DARWIN_EXTSN" 48 (16 0 8) -2 #x20 -2 51 45 20 21 18 66)]
         [linux-opening '("stat" "fstat" #x800 #x100 3 4 6 19 95)]
-        [macos-opening '(4 #x20000 3 4 6 19 102)])
+        [macos-opening '(4 #x20000 3 4 6 19 102)]
+        [linux-creating '(1 #x40 #x80 17)]
+        [macos-creating '(1 #x200 #x800 17)])
     `([ta6le . ,(make-system-layout 144 '(16 24 28 32 48 64 88 96) "lstat" linux-constants linux-sockaddr-in
-                  linux-internals linux-paths linux-opening)]
+                  linux-internals linux-paths linux-opening linux-creating)]
       [tarm64le . ,(make-system-layout 128 '(20 16 24 28 48 64 88 96) "lstat" linux-constants linux-sockaddr-in
-                     linux-internals linux-paths linux-opening)]
+                     linux-internals linux-paths linux-opening linux-creating)]
       [ta6osx . ,(make-system-layout 144 macos-stat-offsets "lstat$INODE64" macos-constants macos-sockaddr-in
-                   macos-internals macos-paths `("stat$INODE64" "fstat$INODE64" ,@macos-opening))]
+                   macos-internals macos-paths `("stat$INODE64" "fstat$INODE64" ,@macos-opening) macos-creating)]
       [tarm64osx . ,(make-system-layout 144 macos-stat-offsets "lstat" macos-constants macos-sockaddr-in
-                      macos-internals macos-paths `("stat" "fstat" ,@macos-opening))])))
+                      macos-internals macos-paths `("stat" "fstat" ,@macos-opening) macos-creating)])))
 
 (define generated-internals
   (let ()
@@ -162,6 +164,11 @@
     (include "build/host/layout.ss")
     (list stat-entry fstat-entry o-nonblock o-noctty f-getfl f-setfl enxio enodev eopnotsupp)))
 
+(define generated-creating
+  (let ()
+    (include "build/host/layout.ss")
+    (list o-wronly o-creat o-excl eexist)))
+
 (test "the generated numbers and layouts are the ones the system's headers give"
   (let ([layout (cond [(assq (machine-type) layouts) => cdr] [else #f])]
         [s (make-ftype-pointer stat 0)])
@@ -182,7 +189,8 @@
               sockaddr-in-port sockaddr-in-addr))
       (check-equal? (system-layout-internals layout) generated-internals)
       (check-equal? (system-layout-paths layout) generated-paths)
-      (check-equal? (system-layout-opening layout) generated-opening))))
+      (check-equal? (system-layout-opening layout) generated-opening)
+      (check-equal? (system-layout-creating layout) generated-creating))))
 
 (test "a path's owner and mode are read through the generated layout, without following a link"
   (let ([file (in-folder "mode")] [link (in-folder "link")])
@@ -532,6 +540,181 @@
                  (if port (begin (close-port port) "regular") "other"))))
            paths))
     (delete-file script)))
+
+(define c-umask (foreign-procedure "umask" (int) int))
+
+(define (with-umask mask thunk)
+  (let ([old #f])
+    (dynamic-wind (lambda () (set! old (c-umask mask))) thunk (lambda () (c-umask old)))))
+
+(define (file-mode path) (fxand #o7777 (cdr (host-path-owner-and-mode path))))
+
+(define (file-bytes path) (call-with-port (open-file-input-port path) get-bytevector-all))
+
+(test "a new name is created with its mode, and the port writes it"
+  (with-umask #o022
+    (lambda ()
+      (let* ([path (in-folder "new")] [port (host-open-new-file path #o640)])
+        (check (and (binary-port? port) (output-port? port)))
+        (check-equal? fd-cloexec (fxand fd-cloexec (c-fcntl (port-file-descriptor port) f-getfd 0)))
+        (check-equal? #o640 (file-mode path))
+        (put-bytevector port (string->utf8 "new\n"))
+        (close-port port)
+        (check-equal? (string->utf8 "new\n") (file-bytes path))
+        (delete-file path))))
+  (with-umask #o077
+    (lambda ()
+      (let* ([path (in-folder "masked")] [port (host-open-new-file path #o666)])
+        (check-equal? #o600 (file-mode path))
+        (close-port port)
+        (delete-file path))))
+  (let* ([path (in-folder "no-access")] [port (host-open-new-file path #o000)])
+    (check-equal? #o000 (file-mode path))
+    (put-bytevector port (string->utf8 "kept"))
+    (close-port port)
+    (chmod path #o600)
+    (check-equal? (string->utf8 "kept") (file-bytes path))
+    (delete-file path)))
+
+(test "the buffer mode is the one asked for"
+  (let* ([path (in-folder "unbuffered")] [port (host-open-new-file path #o600 (buffer-mode none))])
+    (put-bytevector port (string->utf8 "at once"))
+    (check-equal? (string->utf8 "at once") (file-bytes path))
+    (close-port port)
+    (delete-file path))
+  (let* ([path (in-folder "buffered")] [port (host-open-new-file path #o600)])
+    (put-bytevector port (string->utf8 "later"))
+    (check (eof-object? (file-bytes path)))
+    (flush-output-port port)
+    (check-equal? (string->utf8 "later") (file-bytes path))
+    (close-port port)
+    (delete-file path)))
+
+(test "a name already taken gives #f and changes nothing"
+  (check-equal? #f (host-open-new-file plain #o600))
+  (check-equal? #f (host-open-new-file folder #o600))
+  (check-equal? #f (host-open-new-file (in-folder "to-plain") #o600))
+  (check-equal? (string->utf8 "plain\n") (file-bytes plain))
+  (check-equal? #f (host-open-new-file (in-folder "dangling") #o600))
+  (check (host-path-missing? (in-folder "missing")))
+  (check-equal? #f (host-open-new-file (in-folder "loop-a") #o600))
+  (check-equal? #f (host-open-new-file socket-path #o600))
+  (check-equal? #f (host-open-new-file "/dev/null" #o600))
+  (let ([reader (c-open fifo o-nonblock)] [buffer (make-bytevector 16)])
+    (check-equal? #f (host-open-new-file fifo #o600))
+    (check-equal? 0 (c-read reader buffer 16))
+    (c-close reader))
+  (check-equal? #f (host-open-new-file fifo #o600)))
+
+(test "a missing folder raises a does-not-exist error naming the path"
+  (let ([path (in-folder "missing/new")])
+    (check-equal? (list path (list path "No such file or directory"))
+      (guard (c [(i/o-file-does-not-exist-error? c) (list (i/o-error-filename c) (condition-irritants c))])
+        (host-open-new-file path #o600)))))
+
+(unless root?
+  (test "an unwritable folder raises a protection error"
+    (let* ([locked (in-folder "locked")] [path (string-append locked "/new")])
+      (mkdir locked #o555)
+      (check-equal? (list path (host-error-message 13))
+        (guard (c [(i/o-file-protection-error? c) (condition-irritants c)])
+          (host-open-new-file path #o600)))
+      (delete-directory locked))))
+
+(test "a path through a file or a link loop raises a filename error"
+  (check-equal? 'filename (refusal (lambda () (host-open-new-file (string-append plain "/new") #o600))))
+  (check-equal? 'filename (refusal (lambda () (host-open-new-file (string-append (in-folder "loop-a") "/new") #o600)))))
+
+(test "bad arguments raise before anything is created"
+  (let ([path (in-folder "never")])
+    (check-raises assertion-violation? (host-open-new-file 'path #o600))
+    (check-raises assertion-violation? (host-open-new-file path #o10000))
+    (check-raises assertion-violation? (host-open-new-file path -1))
+    (check-raises assertion-violation? (host-open-new-file path "600"))
+    (check-raises assertion-violation? (host-open-new-file path #o600 'fast))
+    (check (host-path-missing? path))))
+
+(when linux?
+  (test "a create on a stalled file system lets other threads collect"
+    (let ([mount (in-folder "stalled")])
+      (mkdir mount)
+      (let-values ([(to from errors pid)
+                    (open-process-ports (format "exec python3 tests/stalled-mount.py '~a'" mount)
+                      (buffer-mode line) (native-transcoder))])
+        (check-equal? "mounted" (get-line from))
+        (let* ([result (box 'waiting)]
+               [creator (fork-thread
+                          (lambda ()
+                            (set-box! result
+                              (with-interrupts-disabled (host-open-new-file (string-append mount "/new") #o600)))))])
+          (check-equal? "creating" (get-line from))
+          (collect-rendezvous)
+          (check-equal? 'waiting (unbox result))
+          (put-string to "release\n")
+          (flush-output-port to)
+          (check-equal? "released" (get-line from))
+          (thread-join creator)
+          (check (output-port? (unbox result)))
+          (when (port? (unbox result)) (close-port (unbox result))))
+        ;; Right after the close a plain unmount can find the mount still
+        ;; busy, which would leave the daemon serving and this test waiting
+        ;; for it to exit.
+        (check-equal? 0 (system (format "fusermount3 -u -z '~a'" mount)))
+        (get-string-all from)
+        (for-each close-port (list to from errors)))
+      (delete-directory mount))))
+
+(define (make-creating-cases root)
+  (mkdir root)
+  (write-file! (string-append root "/taken") "taken\n")
+  (mkdir (string-append root "/sub"))
+  (symlink! (string-append root "/taken") (string-append root "/to-taken"))
+  (symlink! (string-append root "/missing") (string-append root "/dangling"))
+  (symlink! (string-append root "/loop-b") (string-append root "/loop-a"))
+  (symlink! (string-append root "/loop-a") (string-append root "/loop-b"))
+  (check-equal? 0 (c-mkfifo (string-append root "/fifo") #o600))
+  (unless root? (mkdir (string-append root "/locked") #o555))
+  (bound-socket (string-append root "/socket")))
+
+(define creating-cases
+  (append '("new" "taken" "sub" "to-taken" "dangling" "loop-a" "fifo" "socket" "missing/new" "taken/new" "loop-a/new")
+          (if root? '() '("locked/new"))))
+
+(test "each case's answer is Python's from os.open with O_CREAT and O_EXCL"
+  (let* ([ours (in-folder "ours")] [theirs (in-folder "theirs")] [script (in-folder "create.py")]
+         [sockets (list (make-creating-cases ours) (make-creating-cases theirs))]
+         [paths (lambda (root) (append (map (lambda (name) (string-append root "/" name)) creating-cases) '("/dev/null")))])
+    (write-file! script
+      (string-append
+        "import errno, os, sys\n"
+        "for path in sys.argv[1:]:\n"
+        "    try:\n"
+        "        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o640)\n"
+        "    except OSError as e:\n"
+        "        print(errno.errorcode[e.errno])\n"
+        "        continue\n"
+        "    print('created-%o' % (os.fstat(fd).st_mode & 0o7777))\n"
+        "    os.close(fd)\n"))
+    (check-equal?
+      (map (lambda (word)
+             (cond
+               [(string=? word "EEXIST") "taken"]
+               [(or (member word '("ENOENT" "EACCES")) (and (> (string-length word) 8) (string=? "created-" (substring word 0 8)))) word]
+               [else "error"]))
+           (words (command-output
+                    (apply string-append "python3 " script (map (lambda (path) (format " '~a'" path)) (paths theirs))))))
+      (map (lambda (path)
+             (guard (c [(i/o-file-does-not-exist-error? c) "ENOENT"]
+                       [(i/o-file-protection-error? c) "EACCES"]
+                       [(i/o-filename-error? c) "error"])
+               (let ([port (host-open-new-file path #o640)])
+                 (if port
+                     (begin (close-port port) (format "created-~o" (file-mode path)))
+                     "taken"))))
+           (paths ours)))
+    (for-each c-close sockets)
+    (delete-file script)
+    (check-equal? 0 (system (format "rm -rf '~a' '~a'" ours theirs)))))
 
 (c-close socket-fd)
 (chmod unreadable #o600)
