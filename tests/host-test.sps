@@ -634,6 +634,19 @@
     (check-raises assertion-violation? (host-open-new-file path #o600 'fast))
     (check (host-path-missing? path))))
 
+(test "a path with a NUL character raises an assertion, and nothing is created at the path before it"
+  (let ([path (string-append (in-folder "made") "\x0;after")])
+    (check-raises assertion-violation? (host-file-system-space path))
+    (check-raises assertion-violation? (host-read-file path))
+    (check-raises assertion-violation? (host-read-link path))
+    (check-raises assertion-violation? (host-open-regular-file path))
+    (check-raises assertion-violation? (host-open-new-file path #o600))
+    (check-raises assertion-violation? (host-path-owner-and-mode path))
+    (check-raises assertion-violation? (host-path-missing? path))
+    (check-raises assertion-violation? (host-real-path path))
+    (check-raises assertion-violation? (host-set-modified-time! path 0))
+    (check (host-path-missing? (in-folder "made")))))
+
 (when linux?
   (test "a create on a stalled file system lets other threads collect"
     (let ([mount (in-folder "stalled")])

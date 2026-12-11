@@ -37,6 +37,25 @@
 (define (open-descriptors)
   (length (directory-list (if (file-directory? "/proc/self/fd") "/proc/self/fd" "/dev/fd"))))
 
+(test "a raise that lands inside a read and is re-raised by a guard leaves no descriptor open"
+  (let* ([folder (format "~a/chez-host-read-~a" (or (getenv "TMPDIR") "/tmp") (get-process-id))]
+         [plain (string-append folder "/plain")]
+         [wrong 0])
+    (mkdir folder)
+    (call-with-port (open-file-output-port plain) (lambda (p) (put-bytevector p (string->utf8 "plain\n"))))
+    (collect (collect-maximum-generation))
+    (let ([before (open-descriptors)])
+      (do ([k 0 (+ k 1)]) ((= k 2000))
+        (raised-during k
+          (lambda ()
+            (do ([i 0 (+ i 1)]) ((= i 100))
+              (unless (equal? "plain\n" (host-read-file plain)) (set! wrong (+ wrong 1)))))))
+      (collect (collect-maximum-generation))
+      (check-equal? before (open-descriptors)))
+    (check-equal? 0 wrong)
+    (delete-file plain)
+    (delete-directory folder)))
+
 ;; A port the test drops when a raise lands between its open and its close
 ;; is closed by the collector, so the count is taken after a collection.
 (test "a raise that lands inside an open and is re-raised by a guard leaves no descriptor open and closes none twice"

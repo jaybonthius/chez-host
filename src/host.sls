@@ -176,8 +176,13 @@
     (sealed #t)
     (fields total free available files files-free))
 
+  ;; C reads a path to its first NUL, so it would act on a shorter path.
   (define (check-path who path)
-    (unless (string? path) (assertion-violation who "not a string" path)))
+    (unless (string? path) (assertion-violation who "not a string" path))
+    (let ([n (string-length path)])
+      (do ([i 0 (fx+ i 1)]) ((fx= i n))
+        (when (char=? (string-ref path i) #\nul)
+          (assertion-violation who "a path with a NUL character" path)))))
 
   (define (host-file-system-space path)
     (check-path 'host-file-system-space path)
@@ -225,21 +230,18 @@
     (check-path 'host-read-file path)
     (call-with-c-string path
       (lambda (p)
-        (let retry ()
-          (let-values ([(fd errno) (c-open p read-only-cloexec)])
-            (cond
-              [(fx>= fd 0)
-               ;; Closed once: a guard's re-raise runs the winder again, and
-               ;; by then the number may be another file's.
-               (let-values ([(text errno)
-                             (let ([open? #t])
-                               (dynamic-wind
-                                 void
-                                 (lambda () (call-with-foreign chunk-size (lambda (buffer) (read-to-end fd buffer))))
-                                 (lambda () (when open? (set! open? #f) (c-close fd)))))])
-                 (or text (failed 'host-read-file path errno)))]
-              [(fx= errno eintr) (retry)]
-              [else (failed 'host-read-file path errno)]))))))
+        (let-values ([(text errno) (with-interrupts-disabled (read-file p))])
+          (or text (failed 'host-read-file path errno))))))
+
+  ;; A raise from a timer that landed between the open and a winder would
+  ;; leave the descriptor open, so interrupts are held to the close.
+  (define (read-file p)
+    (let-values ([(fd errno) (retrying (lambda () (c-open p read-only-cloexec)))])
+      (if (fx>= fd 0)
+          (let-values ([(text errno) (call-with-foreign chunk-size (lambda (buffer) (read-to-end fd buffer)))])
+            (c-close fd)
+            (values text errno))
+          (values #f errno))))
 
   (define (host-read-link path)
     (check-path 'host-read-link path)
