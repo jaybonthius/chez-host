@@ -103,9 +103,10 @@
   (fields stat-size stat-offsets lstat-entry constants sockaddr-in internals paths opening creating))
 
 ;; From each system's headers: struct stat's size and the offsets of its
-;; links, mode, uid, gid, size, blocks, modified and modified-nanoseconds
-;; fields; then af-inet, sock-stream, sol-socket, so-reuseaddr, shut-rdwr,
-;; eintr, msg-nosignal and so-nosigpipe; then sockaddr_in's size and its
+;; links, mode, uid, gid, size, blocks, modified, modified-nanoseconds,
+;; device and inode fields; then af-inet, sock-stream, sol-socket,
+;; so-reuseaddr, shut-rdwr, eintr, msg-nosignal and so-nosigpipe; then
+;; sockaddr_in's size and its
 ;; length, family, family size, port and address; then what the library
 ;; uses itself: struct passwd's size and name offset, struct group's,
 ;; whether strerror_r returns the message, _SC_CLK_TCK, _SC_PAGESIZE and
@@ -120,7 +121,7 @@
   (let ([linux-constants '(2 1 1 2 2 4 #x4000 #f)]
         [linux-sockaddr-in '(16 #f 0 2 2 4)]
         [linux-internals '(48 0 32 0 #t 2 30 84 112 (8 16 24 32 40 48))]
-        [macos-stat-offsets '(6 4 16 20 96 104 48 56)]
+        [macos-stat-offsets '(6 4 16 20 96 104 48 56 0 8)]
         [macos-constants '(2 1 #xffff 4 2 4 #x80000 #x1022)]
         [macos-sockaddr-in '(16 0 1 1 2 4)]
         [macos-internals '(72 0 32 0 #f 3 29 58 64 (8 16 20 24 28 32))]
@@ -130,9 +131,9 @@
         [macos-opening '(4 #x20000 3 4 6 19 102)]
         [linux-creating '(1 #x40 #x80 17)]
         [macos-creating '(1 #x200 #x800 17)])
-    `([ta6le . ,(make-system-layout 144 '(16 24 28 32 48 64 88 96) "lstat" linux-constants linux-sockaddr-in
+    `([ta6le . ,(make-system-layout 144 '(16 24 28 32 48 64 88 96 0 8) "lstat" linux-constants linux-sockaddr-in
                   linux-internals linux-paths linux-opening linux-creating)]
-      [tarm64le . ,(make-system-layout 128 '(20 16 24 28 48 64 88 96) "lstat" linux-constants linux-sockaddr-in
+      [tarm64le . ,(make-system-layout 128 '(20 16 24 28 48 64 88 96 0 8) "lstat" linux-constants linux-sockaddr-in
                      linux-internals linux-paths linux-opening linux-creating)]
       [ta6osx . ,(make-system-layout 144 macos-stat-offsets "lstat$INODE64" macos-constants macos-sockaddr-in
                    macos-internals macos-paths `("stat$INODE64" "fstat$INODE64" ,@macos-opening) macos-creating)]
@@ -179,7 +180,8 @@
         (map ftype-pointer-address
              (list (ftype-&ref stat (links) s) (ftype-&ref stat (mode) s) (ftype-&ref stat (uid) s)
                    (ftype-&ref stat (gid) s) (ftype-&ref stat (size) s) (ftype-&ref stat (blocks) s)
-                   (ftype-&ref stat (modified) s) (ftype-&ref stat (modified-nanoseconds) s))))
+                   (ftype-&ref stat (modified) s) (ftype-&ref stat (modified-nanoseconds) s)
+                   (ftype-&ref stat (device) s) (ftype-&ref stat (inode) s))))
       (check-equal? (system-layout-lstat-entry layout) lstat-entry)
       (check-equal? '(#o170000 #o040000 #o100000 #o120000) (list s-ifmt s-ifdir s-ifreg s-iflnk))
       (check-equal? (system-layout-constants layout)
@@ -271,6 +273,61 @@
     (c-close (bytevector-s32-native-ref fds 4)))
   (check-raises assertion-violation? (host-sync-file! -1))
   (check-raises assertion-violation? (host-sync-file-data! 'fd)))
+
+(define c-lstat (foreign-procedure lstat-entry (string uptr) int))
+
+(define (path-device-and-inode path)
+  (let ([status (foreign-alloc (ftype-sizeof stat))])
+    (check-equal? 0 (c-lstat path status))
+    (let* ([s (make-ftype-pointer stat status)]
+           [found (cons (ftype-ref stat (device) s) (ftype-ref stat (inode) s))])
+      (foreign-free status)
+      found)))
+
+(test "an open file's device and inode are Python's from os.fstat, and a path's from os.lstat"
+  (let* ([file (in-folder "identity")]
+         [hard (in-folder "identity-hard")]
+         [other (in-folder "identity-other")]
+         [link (in-folder "identity-link")]
+         [script (in-folder "identity.py")]
+         [paths (list file hard other link folder)])
+    (for-each (lambda (path) (close-port (open-file-output-port path (file-options no-fail)))) (list file other))
+    (check-equal? 0 (system (format "ln '~a' '~a' && ln -s '~a' '~a'" file hard other link)))
+    (call-with-port (open-file-output-port script (file-options no-fail) (buffer-mode block) (native-transcoder))
+      (lambda (p)
+        (put-string p
+          (string-append
+            "import os, sys\n"
+            "for path in sys.argv[1:]:\n"
+            "    s = os.lstat(path)\n"
+            "    fd = os.open(path, os.O_RDONLY)\n"
+            "    f = os.fstat(fd)\n"
+            "    os.close(fd)\n"
+            "    print(s.st_dev, s.st_ino, f.st_dev, f.st_ino)\n"))))
+    (let ([opened (map (lambda (path)
+                         (let ([port (open-file-input-port path)])
+                           (let ([found (host-file-device-and-inode (port-file-descriptor port))])
+                             (close-port port)
+                             found)))
+                       paths)])
+      (check-equal?
+        (map string->number
+             (words (command-output
+                      (apply string-append "python3 " script (map (lambda (path) (format " '~a'" path)) paths)))))
+        (apply append
+          (map (lambda (path found) (let ([at (path-device-and-inode path)]) (list (car at) (cdr at) (car found) (cdr found))))
+               paths opened)))
+      (check-equal? (car opened) (cadr opened))
+      (check (not (equal? (car opened) (caddr opened))))
+      (check-equal? (caddr opened) (cadddr opened))
+      (check (not (equal? (path-device-and-inode link) (cadddr opened)))))
+    (let ([fd (c-open file 0)])
+      (check (fx>= fd 0))
+      (c-close fd)
+      (check-equal? #f (host-file-device-and-inode fd)))
+    (check-raises assertion-violation? (host-file-device-and-inode -1))
+    (check-raises assertion-violation? (host-file-device-and-inode 'fd))
+    (for-each delete-file (list file hard other link script))))
 
 (test "an errno's message is the system's"
   (check-equal? "No such file or directory" (host-error-message 2))

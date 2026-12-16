@@ -14,7 +14,7 @@
     host-read-file host-read-link host-errno-kind errno-kind
 
     ;; Paths
-    host-open-regular-file host-open-new-file host-path-owner-and-mode host-path-missing? host-real-path host-set-modified-time!
+    host-open-regular-file host-open-new-file host-path-owner-and-mode host-file-device-and-inode host-path-missing? host-real-path host-set-modified-time!
 
     ;; Durability
     host-sync-file! host-sync-file-data!
@@ -364,6 +364,15 @@
   (define (host-path-owner-and-mode path)
     (let-values ([(found errno) (path-status 'host-path-owner-and-mode path)])
       found))
+
+  (define (host-file-device-and-inode fd)
+    (check-descriptor 'host-file-device-and-inode fd)
+    (call-with-foreign (ftype-sizeof stat)
+      (lambda (status)
+        (let-values ([(result errno) (retrying (lambda () (c-fstat fd status)))])
+          (and (fx= result 0)
+               (let ([s (make-ftype-pointer stat status)])
+                 (cons (ftype-ref stat (device) s) (ftype-ref stat (inode) s))))))))
 
   ;; Any other failure, such as a passing network error, leaves the path
   ;; taken to exist.

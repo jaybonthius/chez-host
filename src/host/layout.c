@@ -78,6 +78,8 @@ static void ftype(const char *name, struct field *fields, size_t count, size_t s
 static void stat_ftype(void)
 {
     struct field fields[] = {
+        FIELD(struct stat, "device", st_dev),
+        FIELD(struct stat, "inode", st_ino),
         FIELD(struct stat, "links", st_nlink),
         FIELD(struct stat, "mode", st_mode),
         FIELD(struct stat, "uid", st_uid),
