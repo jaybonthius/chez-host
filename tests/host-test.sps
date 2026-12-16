@@ -106,17 +106,17 @@
 ;; links, mode, uid, gid, size, blocks, modified, modified-nanoseconds,
 ;; device and inode fields; then af-inet, sock-stream, sol-socket,
 ;; so-reuseaddr, shut-rdwr, eintr, msg-nosignal and so-nosigpipe; then
-;; sockaddr_in's size and its
-;; length, family, family size, port and address; then what the library
-;; uses itself: struct passwd's size and name offset, struct group's,
-;; whether strerror_r returns the message, _SC_CLK_TCK, _SC_PAGESIZE and
-;; _SC_NPROCESSORS_ONLN, and struct statvfs's size and the offsets of its
-;; f_frsize, f_blocks, f_bfree, f_bavail, f_files and f_ffree; then the
-;; name realpath is bound by, struct passwd's home offset, struct
-;; timespec's size and offsets, AT_FDCWD, AT_SYMLINK_NOFOLLOW, UTIME_OMIT,
-;; F_FULLFSYNC, ENOTSUP, ENOTDIR, EISDIR, EXDEV and ENOTEMPTY; then the names
-;; stat and fstat are bound by, O_NONBLOCK, O_NOCTTY, F_GETFL, F_SETFL,
-;; ENXIO, ENODEV and EOPNOTSUPP; then O_WRONLY, O_CREAT, O_EXCL and EEXIST.
+;; sockaddr_in's size and its length, family, family size, port and
+;; address; then what the library uses itself: struct passwd's size and
+;; name offset, struct group's, whether strerror_r returns the message,
+;; _SC_CLK_TCK, _SC_PAGESIZE and _SC_NPROCESSORS_ONLN, and struct statvfs's
+;; size and the offsets of its f_frsize, f_blocks, f_bfree, f_bavail,
+;; f_files and f_ffree; then the name realpath is bound by, struct passwd's
+;; home offset, struct timespec's size and offsets, AT_FDCWD,
+;; AT_SYMLINK_NOFOLLOW, UTIME_OMIT, F_FULLFSYNC, ENOTSUP, ENOTDIR, EISDIR,
+;; EXDEV and ENOTEMPTY; then the names stat and fstat are bound by,
+;; O_NONBLOCK, O_NOCTTY, F_GETFL, F_SETFL, ENXIO, ENODEV and EOPNOTSUPP;
+;; then O_WRONLY, O_CREAT, O_EXCL and EEXIST.
 (define layouts
   (let ([linux-constants '(2 1 1 2 2 4 #x4000 #f)]
         [linux-sockaddr-in '(16 #f 0 2 2 4)]
@@ -232,7 +232,8 @@
     (check (file-directory? home))
     (check-equal? home (host-user-home (host-user-name (c-getuid)))))
   (check-equal? #f (host-user-home "no-such-user-of-chez-host"))
-  (check-raises assertion-violation? (host-user-home 1000)))
+  (check-raises assertion-violation? (host-user-home 1000))
+  (check-raises assertion-violation? (host-user-home (string-append (host-user-name (c-getuid)) "\x0;evil"))))
 
 (test "a path's modified time is set to the second, on a link itself, and a missing path gives its errno"
   (let ([file (in-folder "dated")] [link (in-folder "dated-link")])
@@ -690,6 +691,16 @@
     (check-raises assertion-violation? (host-open-new-file path "600"))
     (check-raises assertion-violation? (host-open-new-file path #o600 'fast))
     (check (host-path-missing? path))))
+
+(test "a port opened or created is named by its path, so a failure on it names the file"
+  (let ([made (in-folder "named-new")])
+    (let ([port (host-open-new-file made #o600)])
+      (check-equal? made (port-name port))
+      (close-port port))
+    (let ([port (host-open-regular-file made)])
+      (check-equal? made (port-name port))
+      (close-port port))
+    (delete-file made)))
 
 (test "a path with a NUL character raises an assertion, and nothing is created at the path before it"
   (let ([path (string-append (in-folder "made") "\x0;after")])

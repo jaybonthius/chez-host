@@ -154,7 +154,7 @@
     (case-lambda
       [() (entry-text c-getpwuid-r (c-getuid) passwd-size passwd-home)]
       [(name)
-       (unless (string? name) (assertion-violation 'host-user-home "not a user name" name))
+       (unless (and (string? name) (not (holds-nul? name))) (assertion-violation 'host-user-home "not a user name" name))
        (call-with-c-string name (lambda (p) (entry-text c-getpwnam-r p passwd-size passwd-home)))]))
 
   (define (host-error-message errno)
@@ -176,13 +176,15 @@
     (sealed #t)
     (fields total free available files files-free))
 
-  ;; C reads a path to its first NUL, so it would act on a shorter path.
+  ;; C reads a string to its first NUL, so it would act on a shorter one.
+  (define (holds-nul? s)
+    (let ([n (string-length s)])
+      (let loop ([i 0])
+        (and (fx< i n) (or (char=? (string-ref s i) #\nul) (loop (fx+ i 1)))))))
+
   (define (check-path who path)
     (unless (string? path) (assertion-violation who "not a string" path))
-    (let ([n (string-length path)])
-      (do ([i 0 (fx+ i 1)]) ((fx= i n))
-        (when (char=? (string-ref path i) #\nul)
-          (assertion-violation who "a path with a NUL character" path)))))
+    (when (holds-nul? path) (assertion-violation who "a path with a NUL character" path)))
 
   (define (host-file-system-space path)
     (check-path 'host-file-system-space path)
@@ -293,7 +295,16 @@
   ;; Scheme only: a thread waiting in a call is beyond them anyway.
   (define (open-regular p path status)
     (let-values ([(port errno) (with-interrupts-disabled (open-descriptor p status))])
-      (if errno (raise-path-error 'host-open-regular-file path errno) port)))
+      (cond
+        [errno (raise-path-error 'host-open-regular-file path errno)]
+        [port (named port path)]
+        [else #f])))
+
+  ;; Chez names a port over a descriptor fd N, so a failed read or write
+  ;; would name no file.
+  (define (named port path)
+    (set-port-name! port path)
+    port)
 
   (define (open-descriptor p status)
     (let-values ([(fd errno) (retrying (lambda () (c-open p read-only-nonblocking)))])
@@ -343,7 +354,7 @@
                                  (values (open-fd-output-port fd b-mode) #f)
                                  (values #f errno))))])
              (cond
-               [port port]
+               [port (named port path)]
                [(fx= errno eexist) #f]
                [else (raise-path-error 'host-open-new-file path errno)]))))]))
 
